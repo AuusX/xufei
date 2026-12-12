@@ -92,11 +92,15 @@ function normalizeOptionalText(value: string | undefined): string | null {
   return trimmed ? trimmed : null;
 }
 
-/** 仅透出展示与 `carpool-amounts` 所需字段；成员微信、邮箱、备注不进入 AI 中心响应。 */
+function maskRequiredText(value: string): string {
+  return maskFullCardNumbers(value) ?? "";
+}
+
+/** 仅透出展示与 `carpool-amounts` 所需字段；成员微信、邮箱、备注不进入 AI 中心响应，姓名防完整卡号透出。 */
 function sanitizeMemberView(member: CarpoolMemberView): AiCenterSourceMember {
   return {
     id: member.id,
-    name: member.name,
+    name: maskRequiredText(member.name),
     ...(member.currency ? { currency: member.currency } : {}),
     ...(member.customAmount !== undefined ? { customAmount: member.customAmount } : {}),
     amount: member.amount,
@@ -118,13 +122,14 @@ function sanitizeMemberView(member: CarpoolMemberView): AiCenterSourceMember {
 
 function rowToLink(row: AiCenterLinkRow): AiCenterLink {
   const accountStatus = toAccountStatus(row.account_status);
+  const cardLast4 = sanitizeReadCardLast4(row.card_last4);
   return {
     subscriptionId: row.subscription_id,
     platformId: row.platform_id,
     ...(row.alias ? { alias: row.alias } : {}),
     ...(row.email ? { email: row.email } : {}),
     ...(row.card_name ? { cardName: row.card_name } : {}),
-    ...(row.card_last4 ? { cardLast4: row.card_last4 } : {}),
+    ...(cardLast4 ? { cardLast4 } : {}),
     ...(row.plan ? { plan: row.plan } : {}),
     ...(row.login_method ? { loginMethod: row.login_method } : {}),
     ...(row.usage ? { usage: row.usage } : {}),
@@ -162,48 +167,49 @@ async function allSubscriptionsOwnedByUser(env: Env, userId: string, subscriptio
 export async function getAiCenterState(env: Env, userId: string): Promise<AiCenterStateResponse> {
   await Promise.all([ensureAiCenterSchema(env), ensureCarpoolSchema(env)]);
 
-  const [stateRow, platformRows, linkRows, subRows, planJoinRows, overlayMap, carMetaMap, today] = await Promise.all([
-    env.DB.prepare(`SELECT revision FROM ai_center_state WHERE user_id = ? LIMIT 1`)
-      .bind(userId)
-      .first<AiCenterStateRow>(),
-    env.DB.prepare(`SELECT id, name, pinned FROM ai_center_platform WHERE user_id = ? ORDER BY sort_order ASC`)
-      .bind(userId)
-      .all<AiCenterPlatformRow>(),
-    env.DB.prepare(
-      `SELECT l.subscription_id, l.platform_id, l.alias, l.email, l.card_name, l.card_last4,
-              l.plan, l.login_method, l.usage, l.account_status
-       FROM ai_center_link l
-       JOIN subscriptions s ON s.id = l.subscription_id AND s.user_id = l.user_id
-       WHERE l.user_id = ?
-       ORDER BY l.sort_order ASC`,
-    )
-      .bind(userId)
-      .all<AiCenterLinkRow>(),
-    env.DB.prepare(
-      `SELECT ${SUBSCRIPTION_COLUMNS}, s.payment_method, s.website, s.notes
-       FROM subscriptions s
-       WHERE s.user_id = ?
-       ORDER BY s.next_billing_date ASC, s.id ASC`,
-    )
-      .bind(userId)
-      .all<AiCenterSubscriptionRow>(),
-    env.DB.prepare(
-      `SELECT ps.subscription_id AS subscription_id, p.id AS plan_id, p.name AS plan_name
-       FROM carpool_plan_subscription ps
-       JOIN carpool_plan p ON p.id = ps.plan_id AND p.user_id = ps.user_id
-       WHERE ps.user_id = ?
-       ORDER BY p.created_at ASC, p.id ASC`,
-    )
-      .bind(userId)
-      .all<SubscriptionPlanJoinRow>(),
+  // 配置三表（revision / platforms / links）与订阅/计划在同一 D1 batch 事务快照内读取，
+  // 防止与并发 PUT 交错读出混合新旧状态而绕过乐观锁版本校验。
+  const [snapshotResults, overlayMap, carMetaMap, today] = await Promise.all([
+    env.DB.batch([
+      env.DB.prepare(`SELECT revision FROM ai_center_state WHERE user_id = ? LIMIT 1`).bind(userId),
+      env.DB.prepare(`SELECT id, name, pinned FROM ai_center_platform WHERE user_id = ? ORDER BY sort_order ASC`).bind(userId),
+      env.DB.prepare(
+        `SELECT l.subscription_id, l.platform_id, l.alias, l.email, l.card_name, l.card_last4,
+                l.plan, l.login_method, l.usage, l.account_status
+         FROM ai_center_link l
+         JOIN subscriptions s ON s.id = l.subscription_id AND s.user_id = l.user_id
+         WHERE l.user_id = ?
+         ORDER BY l.sort_order ASC`,
+      ).bind(userId),
+      env.DB.prepare(
+        `SELECT ${SUBSCRIPTION_COLUMNS}, s.payment_method, s.website, s.notes
+         FROM subscriptions s
+         WHERE s.user_id = ?
+         ORDER BY s.next_billing_date ASC, s.id ASC`,
+      ).bind(userId),
+      env.DB.prepare(
+        `SELECT ps.subscription_id AS subscription_id, p.id AS plan_id, p.name AS plan_name
+         FROM carpool_plan_subscription ps
+         JOIN carpool_plan p ON p.id = ps.plan_id AND p.user_id = ps.user_id
+         WHERE ps.user_id = ?
+         ORDER BY p.created_at ASC, p.id ASC`,
+      ).bind(userId),
+    ]),
     fetchOverlayMap(env, userId),
     fetchCarMetaMap(env, userId),
     todayForUser(env, userId),
   ]);
 
+  const [stateResult, platformResult, linkResult, subResult, planJoinResult] = snapshotResults;
+  const stateRow = (stateResult?.results?.[0] as AiCenterStateRow | undefined) ?? null;
+  const platformRows = (platformResult?.results ?? []) as AiCenterPlatformRow[];
+  const linkRows = (linkResult?.results ?? []) as AiCenterLinkRow[];
+  const subRows = (subResult?.results ?? []) as AiCenterSubscriptionRow[];
+  const planJoinRows = (planJoinResult?.results ?? []) as SubscriptionPlanJoinRow[];
+
   const plansBySubId = new Map<string, AiCenterSourcePlanRef[]>();
   const seenPlanBySubId = new Map<string, Set<string>>();
-  for (const row of planJoinRows.results ?? []) {
+  for (const row of planJoinRows) {
     let seen = seenPlanBySubId.get(row.subscription_id);
     if (!seen) {
       seen = new Set<string>();
@@ -212,12 +218,12 @@ export async function getAiCenterState(env: Env, userId: string): Promise<AiCent
     if (seen.has(row.plan_id)) continue;
     seen.add(row.plan_id);
     const list = plansBySubId.get(row.subscription_id) ?? [];
-    list.push({ id: row.plan_id, name: row.plan_name });
+    list.push({ id: row.plan_id, name: maskRequiredText(row.plan_name) });
     plansBySubId.set(row.subscription_id, list);
   }
 
   const liveSubIds = new Set<string>();
-  const subscriptions: AiCenterSource[] = (subRows.results ?? []).map((row) => {
+  const subscriptions: AiCenterSource[] = subRows.map((row) => {
     liveSubIds.add(row.id);
     const carpoolView = buildSubscriptionView(row, overlayMap, carMetaMap, today);
     const rawCarMeta = carMetaMap.get(row.id);
@@ -231,7 +237,7 @@ export async function getAiCenterState(env: Env, userId: string): Promise<AiCent
     });
     return {
       id: carpoolView.id,
-      name: carpoolView.name,
+      name: maskRequiredText(carpoolView.name),
       logo: carpoolView.logo,
       price: carpoolView.price,
       currency: carpoolView.currency,
@@ -264,13 +270,13 @@ export async function getAiCenterState(env: Env, userId: string): Promise<AiCent
     };
   }
 
-  const platforms: AiCenterPlatform[] = (platformRows.results ?? []).map((row) => ({
+  const platforms: AiCenterPlatform[] = platformRows.map((row) => ({
     id: row.id,
     name: row.name,
     pinned: row.pinned === 1,
   }));
   const platformIds = new Set(platforms.map((platform) => platform.id));
-  const links: AiCenterLink[] = (linkRows.results ?? [])
+  const links: AiCenterLink[] = linkRows
     .filter((row) => liveSubIds.has(row.subscription_id) && platformIds.has(row.platform_id))
     .map(rowToLink);
 
@@ -328,7 +334,7 @@ export async function saveAiCenterState(
     );
   }
 
-  // 3. 推进 revision 并原子替换当前用户的平台与关联。
+  // 3. 推进 revision 并原子替换当前用户的关联与平台（先清子表 link 再清父表 platform）。
   statements.push(
     env.DB.prepare(
       `INSERT INTO ai_center_state (user_id, revision, created_at, updated_at)
@@ -337,6 +343,7 @@ export async function saveAiCenterState(
          revision = excluded.revision,
          updated_at = excluded.updated_at`,
     ).bind(userId, nextRevision, now, now),
+    env.DB.prepare(`DELETE FROM ai_center_link WHERE user_id = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM ai_center_platform WHERE user_id = ?`).bind(userId),
   );
 
@@ -360,8 +367,6 @@ export async function saveAiCenterState(
       ).bind(userId, JSON.stringify(chunk)),
     );
   }
-
-  statements.push(env.DB.prepare(`DELETE FROM ai_center_link WHERE user_id = ?`).bind(userId));
 
   const linkPayload = input.links.map((link, index) => ({
     subscriptionId: link.subscriptionId,

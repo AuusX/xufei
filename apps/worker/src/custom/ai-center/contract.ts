@@ -184,13 +184,11 @@ export function maskFullCardNumbers(value: string | null): string | null {
   return masked.trim() || null;
 }
 
-/** 防止拼车 meta.card_last4 历史脏数据把完整卡号透出到 AI 中心。 */
+/** 源 cardLast4 只允许规范 4 位数字；历史脏数据（完整卡号、非 4 位或夹带文本）一律收敛为 null。 */
 export function sanitizeReadCardLast4(value: string | null): string | null {
   if (value === null) return null;
   const trimmed = value.trim();
-  if (!trimmed) return null;
-  if (containsFullCardNumber(trimmed)) return null;
-  return trimmed;
+  return /^\d{4}$/.test(trimmed) ? trimmed : null;
 }
 
 function safeIdSchema(maxLen: number) {

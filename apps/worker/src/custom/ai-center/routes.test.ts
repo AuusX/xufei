@@ -22,12 +22,12 @@ import { subscriptionDerivedMutationPlan } from "../../subscription-derived-stat
 import {
   insertSubscriptionStatement,
   NOW,
-  openDerivedStateDatabase,
   subscriptionRow,
   USER_ID as USER_A,
 } from "../../subscription-d1-test-support";
 import type { Env, SubscriptionRow } from "../../types";
 import { DEFAULT_AI_CENTER_PLATFORMS } from "./contract";
+import { openAiCenterTestDatabase } from "./test-support";
 
 const USER_B = "usr_ai_routes_b";
 const ORIGIN = "https://xufei.test";
@@ -129,7 +129,7 @@ async function callWorker(request: Request, env: Env): Promise<Response> {
 }
 
 describe("ai-center worker routes", () => {
-  const fixtures: ReturnType<typeof openDerivedStateDatabase>[] = [];
+  const fixtures: ReturnType<typeof openAiCenterTestDatabase>[] = [];
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -142,7 +142,7 @@ describe("ai-center worker routes", () => {
   });
 
   async function setup() {
-    const fixture = openDerivedStateDatabase();
+    const fixture = openAiCenterTestDatabase();
     fixtures.push(fixture);
     initAuthSchema(fixture.db);
     const credsA = await seedUserWithSession(fixture.db, USER_A, "a@example.com");
@@ -409,5 +409,102 @@ describe("ai-center worker routes", () => {
         details: { currentRevision: 1 },
       },
     });
+  });
+
+  it("extracts card hints from subscription name over built-in/custom payment IDs and cascades deletes cleanly", async () => {
+    const { db, env, credsA, credsB, authedRequest } = await setup();
+    const subA = await seedSubscription(env, USER_A, "sub_wrangler_repro", {
+      name: "desk@example.invalid 招商银行信用卡",
+      notes: "尾号8821",
+      payment_method: null,
+    });
+    const subA2 = await seedSubscription(env, USER_A, "sub_builtin_pm", {
+      name: "desk@example.invalid 汇丰银行",
+      notes: "尾号 6688",
+      payment_method: "credit_card",
+    });
+    const subB = await seedSubscription(env, USER_B, "sub_b_keep", {
+      name: "Claude Pro",
+      payment_method: "pm_custom_01",
+      notes: "招行Visa 尾号 1122",
+    });
+
+    const getRes = await authedRequest(credsA, "GET");
+    expect(getRes.status).toBe(200);
+    const bodyA = (await getRes.json()) as {
+      ok: boolean;
+      data: {
+        subscriptions: Array<{
+          id: string;
+          hints: {
+            email: string | null;
+            cardName: string | null;
+            cardLast4: string | null;
+            platformId: string | null;
+            plan: string | null;
+          };
+        }>;
+      };
+    };
+    expect(bodyA.ok).toBe(true);
+    expect(bodyA.data.subscriptions.find((s) => s.id === subA.id)?.hints).toEqual({
+      email: "desk@example.invalid",
+      cardName: "招商银行信用卡",
+      cardLast4: "8821",
+      platformId: null,
+      plan: null,
+    });
+    expect(bodyA.data.subscriptions.find((s) => s.id === subA2.id)?.hints).toEqual({
+      email: "desk@example.invalid",
+      cardName: "汇丰银行",
+      cardLast4: "6688",
+      platformId: null,
+      plan: null,
+    });
+
+    // 保存双方关联后删除 User A 的订阅与账号，验证物理级联与用户隔离
+    expect(
+      (
+        await authedRequest(credsA, "PUT", {
+          body: {
+            revision: 0,
+            platforms: [{ id: "claude", name: "Claude", pinned: false }],
+            links: [{ subscriptionId: subA.id, platformId: "claude", email: "desk@example.invalid" }],
+          },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await authedRequest(credsB, "PUT", {
+          body: {
+            revision: 0,
+            platforms: [{ id: "claude", name: "Claude", pinned: false }],
+            links: [{ subscriptionId: subB.id, platformId: "claude", email: "b@example.invalid" }],
+          },
+        })
+      ).status,
+    ).toBe(200);
+
+    db.prepare("DELETE FROM subscriptions WHERE id = ?").run(subA.id);
+    expect(db.prepare("SELECT COUNT(*) AS c FROM ai_center_link WHERE subscription_id = ?").get(subA.id)).toEqual({ c: 0 });
+
+    db.prepare("DELETE FROM users WHERE id = ?").run(USER_A);
+    expect(db.prepare("SELECT COUNT(*) AS c FROM ai_center_state WHERE user_id = ?").get(USER_A)).toEqual({ c: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS c FROM ai_center_platform WHERE user_id = ?").get(USER_A)).toEqual({ c: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS c FROM ai_center_link WHERE user_id = ?").get(USER_A)).toEqual({ c: 0 });
+
+    const getB = await authedRequest(credsB, "GET");
+    expect(getB.status).toBe(200);
+    const bodyB = (await getB.json()) as {
+      data: {
+        links: Array<{ subscriptionId: string }>;
+        subscriptions: Array<{ id: string; hints: { cardName: string | null; cardLast4: string | null } }>;
+      };
+    };
+    expect(bodyB.data.links.map((l) => l.subscriptionId)).toEqual([subB.id]);
+    expect(bodyB.data.subscriptions[0]?.hints.cardName).toBe("招行Visa");
+    expect(bodyB.data.subscriptions[0]?.hints.cardLast4).toBe("1122");
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 });

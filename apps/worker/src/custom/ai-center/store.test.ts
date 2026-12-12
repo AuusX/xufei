@@ -10,14 +10,15 @@ import { subscriptionDerivedMutationPlan } from "../../subscription-derived-stat
 import {
   insertSubscriptionStatement,
   NOW,
-  openDerivedStateDatabase,
   subscriptionRow,
   USER_ID as USER_A,
 } from "../../subscription-d1-test-support";
 import type { Env, SubscriptionRow } from "../../types";
 import { addSubscriptionToPlan, createCarpoolPlan } from "../carpool/store";
 import { DEFAULT_AI_CENTER_PLATFORMS } from "./contract";
+import { ensureAiCenterSchema } from "./schema";
 import { getAiCenterState, saveAiCenterState } from "./store";
+import { openAiCenterTestDatabase } from "./test-support";
 
 const USER_B = "usr_ai_center_second";
 
@@ -56,7 +57,7 @@ async function seedSubscription(
 }
 
 describe("ai-center store", () => {
-  const fixtures: ReturnType<typeof openDerivedStateDatabase>[] = [];
+  const fixtures: ReturnType<typeof openAiCenterTestDatabase>[] = [];
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -69,7 +70,7 @@ describe("ai-center store", () => {
   });
 
   function setup() {
-    const fixture = openDerivedStateDatabase();
+    const fixture = openAiCenterTestDatabase();
     fixtures.push(fixture);
     addUser(fixture.db, USER_B);
     return fixture;
@@ -411,5 +412,287 @@ describe("ai-center store", () => {
     expect(afterDeleteRace.revision).toBe(2);
     expect(afterDeleteRace.platforms).toEqual([{ id: "claude", name: "Claude", pinned: false }]);
     expect(afterDeleteRace.links).toEqual([{ subscriptionId: sub1.id, platformId: "claude", alias: "v1" }]);
+  });
+
+  it("reads revision, platforms, links, and subscriptions in one D1 batch snapshot without mixing concurrent writes", async () => {
+    const { db, env } = setup();
+    const sub1 = await seedSubscription(env, USER_A, "sub_snap_1", { name: "Claude Pro" });
+    const sub2 = await seedSubscription(env, USER_A, "sub_snap_2", { name: "ChatGPT Plus" });
+
+    expect(
+      await saveAiCenterState(env, USER_A, {
+        revision: 0,
+        platforms: [{ id: "claude", name: "Claude", pinned: false }],
+        links: [{ subscriptionId: sub1.id, platformId: "claude", alias: "v1" }],
+      }),
+    ).toEqual({ ok: true, revision: 1 });
+
+    // 若 GET 仍拆成多次独立 prepare().first()/all()，并发写会插入两次读之间导致混合新旧状态；
+    // 改为单次 D1 batch 后，整批在同一事务内原子读取，写入只能发生在 batch 之前或之后。
+    const originalBatch = env.DB.batch.bind(env.DB);
+    const readBatchSizes: number[] = [];
+    let standaloneReadQueries = 0;
+    let countingReads = false;
+    let triggerConcurrentWrite = false;
+
+    const observedEnv: Env = {
+      ...env,
+      DB: {
+        prepare: (sql: string) => {
+          const stmt = env.DB.prepare(sql);
+          const isSnapshotTable = /\b(?:ai_center_(?:state|platform|link)|subscriptions)\b/i.test(sql);
+          if (!isSnapshotTable) return stmt;
+          const wrap = (target: D1PreparedStatement) => ({
+            __raw: target,
+            bind: (...values: unknown[]) => wrap(target.bind(...values)),
+            all: (...args: unknown[]) => {
+              if (countingReads) standaloneReadQueries += 1;
+              return (target.all as (...a: unknown[]) => Promise<D1Result>)(...args);
+            },
+            first: (...args: unknown[]) => {
+              if (countingReads) standaloneReadQueries += 1;
+              return (target.first as (...a: unknown[]) => Promise<unknown>)(...args);
+            },
+            run: (...args: unknown[]) => (target.run as (...a: unknown[]) => Promise<D1Result>)(...args),
+          });
+          return wrap(stmt);
+        },
+        batch: async (statements: Array<{ __raw?: D1PreparedStatement } & D1PreparedStatement>) => {
+          const rawStatements = statements.map((s) => s.__raw ?? s);
+          if (countingReads) readBatchSizes.push(rawStatements.length);
+          const results = await originalBatch(rawStatements);
+          if (triggerConcurrentWrite) {
+            triggerConcurrentWrite = false;
+            // 紧随读 batch 之后立刻发生并发写入推到 v2，不得污染本次已读取的 v1 快照
+            await saveAiCenterState(env, USER_A, {
+              revision: 1,
+              platforms: [{ id: "chatgpt", name: "ChatGPT", pinned: true }],
+              links: [{ subscriptionId: sub2.id, platformId: "chatgpt", alias: "v2" }],
+            });
+          }
+          return results;
+        },
+      } as unknown as D1Database,
+    };
+
+    // 先完成 observedEnv 实例的建表缓存预热，确保接下来统计的 batch 调用仅对应 GET 快照读
+    await getAiCenterState(observedEnv, USER_A);
+    countingReads = true;
+    triggerConcurrentWrite = true;
+
+    const snapshotV1 = await getAiCenterState(observedEnv, USER_A);
+    countingReads = false;
+    expect(standaloneReadQueries).toBe(0);
+    expect(readBatchSizes).toEqual([5]);
+    expect(snapshotV1.revision).toBe(1);
+    expect(snapshotV1.platforms).toEqual([{ id: "claude", name: "Claude", pinned: false }]);
+    expect(snapshotV1.links).toEqual([{ subscriptionId: sub1.id, platformId: "claude", alias: "v1" }]);
+
+    // 并发读写验证：GET 与 PUT 同时发起时，读取结果要么是完整 v2，要么是完整 v3，绝不混合
+    const [concurrentRead, concurrentWrite] = await Promise.all([
+      getAiCenterState(env, USER_A),
+      saveAiCenterState(env, USER_A, {
+        revision: 2,
+        platforms: [{ id: "deepseek", name: "DeepSeek", pinned: false }],
+        links: [{ subscriptionId: sub1.id, platformId: "deepseek", alias: "v3" }],
+      }),
+    ]);
+    expect(concurrentWrite).toEqual({ ok: true, revision: 3 });
+    if (concurrentRead.revision === 2) {
+      expect(concurrentRead.platforms).toEqual([{ id: "chatgpt", name: "ChatGPT", pinned: true }]);
+      expect(concurrentRead.links).toEqual([{ subscriptionId: sub2.id, platformId: "chatgpt", alias: "v2" }]);
+    } else {
+      expect(concurrentRead.revision).toBe(3);
+      expect(concurrentRead.platforms).toEqual([{ id: "deepseek", name: "DeepSeek", pinned: false }]);
+      expect(concurrentRead.links).toEqual([{ subscriptionId: sub1.id, platformId: "deepseek", alias: "v3" }]);
+    }
+
+    const snapshotV3 = await getAiCenterState(env, USER_A);
+    expect(snapshotV3.revision).toBe(3);
+    expect(snapshotV3.platforms).toEqual([{ id: "deepseek", name: "DeepSeek", pinned: false }]);
+    expect(snapshotV3.links).toEqual([{ subscriptionId: sub1.id, platformId: "deepseek", alias: "v3" }]);
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
+  it("physically cascades deletes on subscription and user removal while preserving isolation and FK integrity", async () => {
+    const { db, env } = setup();
+    const subA1 = await seedSubscription(env, USER_A, "sub_fk_a1", { name: "Claude Pro A1" });
+    const subA2 = await seedSubscription(env, USER_A, "sub_fk_a2", { name: "ChatGPT Plus A2" });
+    const subB1 = await seedSubscription(env, USER_B, "sub_fk_b1", { name: "Gemini Pro B1" });
+
+    expect(
+      await saveAiCenterState(env, USER_A, {
+        revision: 0,
+        platforms: [
+          { id: "claude", name: "Claude", pinned: false },
+          { id: "chatgpt", name: "ChatGPT", pinned: false },
+        ],
+        links: [
+          { subscriptionId: subA1.id, platformId: "claude", email: "user-a1@example.invalid" },
+          { subscriptionId: subA2.id, platformId: "chatgpt", email: "user-a2@example.invalid" },
+        ],
+      }),
+    ).toEqual({ ok: true, revision: 1 });
+
+    expect(
+      await saveAiCenterState(env, USER_B, {
+        revision: 0,
+        platforms: [{ id: "gemini", name: "Gemini", pinned: true }],
+        links: [{ subscriptionId: subB1.id, platformId: "gemini", email: "user-b1@example.invalid" }],
+      }),
+    ).toEqual({ ok: true, revision: 1 });
+
+    // 1. 删除单个订阅：物理级联删除该订阅的 ai_center_link（含邮箱），不波及同用户其他订阅与 User B
+    db.prepare("DELETE FROM subscriptions WHERE id = ?").run(subA1.id);
+    expect(
+      db.prepare("SELECT COUNT(*) AS c FROM ai_center_link WHERE subscription_id = ?").get(subA1.id),
+    ).toEqual({ c: 0 });
+    expect(
+      db.prepare("SELECT email FROM ai_center_link WHERE user_id = ? ORDER BY subscription_id").all(USER_A),
+    ).toEqual([{ email: "user-a2@example.invalid" }]);
+    expect(
+      db.prepare("SELECT email FROM ai_center_link WHERE user_id = ?").all(USER_B),
+    ).toEqual([{ email: "user-b1@example.invalid" }]);
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+
+    // 2. 注销用户 A：物理级联删除用户 A 的 state / platform / link，用户 B 完整保留
+    db.prepare("DELETE FROM users WHERE id = ?").run(USER_A);
+    expect(db.prepare("SELECT COUNT(*) AS c FROM ai_center_state WHERE user_id = ?").get(USER_A)).toEqual({ c: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS c FROM ai_center_platform WHERE user_id = ?").get(USER_A)).toEqual({ c: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS c FROM ai_center_link WHERE user_id = ?").get(USER_A)).toEqual({ c: 0 });
+
+    const stateB = await getAiCenterState(env, USER_B);
+    expect(stateB.revision).toBe(1);
+    expect(stateB.platforms).toEqual([{ id: "gemini", name: "Gemini", pinned: true }]);
+    expect(stateB.links).toEqual([
+      { subscriptionId: subB1.id, platformId: "gemini", email: "user-b1@example.invalid" },
+    ]);
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
+  it("upgrades existing legacy test DB tables without FKs, prunes orphans, and enforces CASCADE afterwards", async () => {
+    const { db, env } = setup();
+    const subA = await seedSubscription(env, USER_A, "sub_legacy_a", { name: "Claude Pro" });
+
+    // 模拟早期测试库（无 FK 定义）及孤儿残留数据
+    db.exec(`
+      CREATE TABLE ai_center_state (
+        user_id TEXT PRIMARY KEY,
+        revision INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE ai_center_platform (
+        user_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL,
+        PRIMARY KEY (user_id, id)
+      );
+      CREATE TABLE ai_center_link (
+        user_id TEXT NOT NULL,
+        subscription_id TEXT NOT NULL,
+        platform_id TEXT NOT NULL,
+        alias TEXT,
+        email TEXT,
+        card_name TEXT,
+        card_last4 TEXT,
+        plan TEXT,
+        login_method TEXT,
+        usage TEXT,
+        account_status TEXT,
+        sort_order INTEGER NOT NULL,
+        PRIMARY KEY (user_id, subscription_id)
+      );
+    `);
+    db.prepare(
+      `INSERT INTO ai_center_state VALUES (?, 3, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z'),
+                                          ('ghost_user', 1, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z')`,
+    ).run(USER_A);
+    db.prepare(
+      `INSERT INTO ai_center_platform VALUES (?, 'claude', 'Claude', 1, 0),
+                                             ('ghost_user', 'claude', 'Claude', 0, 0)`,
+    ).run(USER_A);
+    db.prepare(
+      `INSERT INTO ai_center_link VALUES
+        (?, ?, 'claude', '主力', 'keep@example.invalid', NULL, '8821', NULL, NULL, NULL, 'normal', 0),
+        (?, 'ghost_sub', 'claude', '孤儿', 'orphan@example.invalid', NULL, NULL, NULL, NULL, NULL, NULL, 1)`,
+    ).run(USER_A, subA.id, USER_A);
+
+    await ensureAiCenterSchema(env);
+
+    // 有效数据保留，孤儿行已被清理，且外键检查通过
+    const upgraded = await getAiCenterState(env, USER_A);
+    expect(upgraded.revision).toBe(3);
+    expect(upgraded.platforms).toEqual([{ id: "claude", name: "Claude", pinned: true }]);
+    expect(upgraded.links).toEqual([
+      {
+        subscriptionId: subA.id,
+        platformId: "claude",
+        alias: "主力",
+        email: "keep@example.invalid",
+        cardLast4: "8821",
+        accountStatus: "normal",
+      },
+    ]);
+    expect(db.prepare("SELECT COUNT(*) AS c FROM ai_center_state WHERE user_id = 'ghost_user'").get()).toEqual({ c: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS c FROM ai_center_link WHERE subscription_id = 'ghost_sub'").get()).toEqual({ c: 0 });
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+
+    // 升级后删除原订阅即可物理级联清理
+    db.prepare("DELETE FROM subscriptions WHERE id = ?").run(subA.id);
+    expect(db.prepare("SELECT COUNT(*) AS c FROM ai_center_link WHERE subscription_id = ?").get(subA.id)).toEqual({ c: 0 });
+    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
+  it("masks full card numbers in historical subscription/member/plan names and restricts source cardLast4 to 4 digits or null", async () => {
+    const { db, env } = setup();
+    const subDirty = await seedSubscription(env, USER_A, "sub_dirty_pan", {
+      name: "desk@example.invalid 招商银行信用卡 4111 1111 1111 4242",
+      payment_method: "credit_card",
+      notes: "尾号8821",
+      cost_sharing_json: JSON.stringify({
+        enabled: true,
+        splitMode: "equal",
+        members: [{ id: "m_pan", name: "Alice 4111-1111-1111-9876" }],
+      }),
+    });
+    const subNon4 = await seedSubscription(env, USER_A, "sub_dirty_last4", {
+      name: "Claude Pro",
+    });
+
+    const plan = await createCarpoolPlan(env, USER_A, "车队 378282246310005");
+    await addSubscriptionToPlan(env, USER_A, plan.id, subDirty.id);
+
+    db.prepare(
+      `INSERT INTO carpool_subscription_meta (user_id, subscription_id, account, card_last4, created_at, updated_at)
+       VALUES (?, ?, 'card 4111 1111 1111 4242', '尾号 8821', '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z'),
+              (?, ?, 'valid@example.invalid', '12345', '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z')`,
+    ).run(USER_A, subDirty.id, USER_A, subNon4.id);
+
+    const state = await getAiCenterState(env, USER_A);
+    const dirtyView = state.subscriptions.find((s) => s.id === subDirty.id)!;
+    const non4View = state.subscriptions.find((s) => s.id === subNon4.id)!;
+
+    expect(dirtyView.name).toBe("desk@example.invalid 招商银行信用卡 ••••4242");
+    expect(dirtyView.account).toBe("card ••••4242");
+    expect(dirtyView.members[0]?.name).toBe("Alice ••••9876");
+    expect(dirtyView.plans).toEqual([{ id: plan.id, name: "车队 ••••0005" }]);
+    // 源 cardLast4 严格只透传 4 位数字或 null；hints 仍能从专有字段/备注识别有效尾号与卡名
+    expect(dirtyView.cardLast4).toBeNull();
+    expect(non4View.cardLast4).toBeNull();
+    expect(dirtyView.hints).toEqual({
+      email: "desk@example.invalid",
+      cardName: "招商银行信用卡",
+      cardLast4: "8821",
+      platformId: null,
+      plan: null,
+    });
+
+    const serialized = JSON.stringify(state);
+    expect(serialized).not.toContain("4111 1111 1111 4242");
+    expect(serialized).not.toContain("4111-1111-1111-9876");
+    expect(serialized).not.toContain("378282246310005");
   });
 });

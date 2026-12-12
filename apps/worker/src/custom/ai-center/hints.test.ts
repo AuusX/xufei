@@ -2,7 +2,12 @@
  * AI 中心本地规则 hints 识别器与敏感卡号/凭据守卫单元测试。
  */
 import { describe, expect, it } from "vitest";
-import { containsFullCardNumber, containsSensitiveValue, maskFullCardNumbers } from "./contract";
+import {
+  containsFullCardNumber,
+  containsSensitiveValue,
+  maskFullCardNumbers,
+  sanitizeReadCardLast4,
+} from "./contract";
 import { extractAiCenterHints } from "./hints";
 
 describe("extractAiCenterHints", () => {
@@ -175,6 +180,247 @@ describe("extractAiCenterHints", () => {
         notes: null,
       }).cardLast4,
     ).toBe("2026");
+  });
+
+  it("extracts card names from subscription name and notes without truncating bank names", () => {
+    // 主线程真实本地 Wrangler 复现场景
+    expect(
+      extractAiCenterHints({
+        name: "desk@example.invalid 招商银行信用卡",
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: null,
+        notes: "尾号8821",
+      }),
+    ).toEqual({
+      email: "desk@example.invalid",
+      cardName: "招商银行信用卡",
+      cardLast4: "8821",
+      platformId: null,
+      plan: null,
+    });
+
+    expect(
+      extractAiCenterHints({
+        name: "desk@example.invalid 招行Visa",
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: null,
+        notes: null,
+      }),
+    ).toEqual({
+      email: "desk@example.invalid",
+      cardName: "招行Visa",
+      cardLast4: null,
+      platformId: null,
+      plan: null,
+    });
+
+    expect(
+      extractAiCenterHints({
+        name: "desk@example.invalid 招行8821",
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: null,
+        notes: null,
+      }),
+    ).toEqual({
+      email: "desk@example.invalid",
+      cardName: "招行",
+      cardLast4: "8821",
+      platformId: null,
+      plan: null,
+    });
+
+    expect(
+      extractAiCenterHints({
+        name: "desk@example.invalid 中信银行信用卡",
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: null,
+        notes: null,
+      }),
+    ).toEqual({
+      email: "desk@example.invalid",
+      cardName: "中信银行信用卡",
+      cardLast4: null,
+      platformId: null,
+      plan: null,
+    });
+
+    expect(
+      extractAiCenterHints({
+        name: "desk@example.invalid 汇丰银行",
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: null,
+        notes: "尾号 6688",
+      }),
+    ).toEqual({
+      email: "desk@example.invalid",
+      cardName: "汇丰银行",
+      cardLast4: "6688",
+      platformId: null,
+      plan: null,
+    });
+
+    expect(
+      extractAiCenterHints({
+        name: "desk@example.invalid 汇丰银行信用卡",
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: null,
+        notes: null,
+      }).cardName,
+    ).toBe("汇丰银行信用卡");
+
+    expect(
+      extractAiCenterHints({
+        name: "desk@example.invalid 建设银行全币种信用卡",
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: null,
+        notes: null,
+      }).cardName,
+    ).toBe("建设银行全币种信用卡");
+  });
+
+  it("does not let built-in enums or custom payment method IDs override real card names in name or notes", () => {
+    for (const paymentMethod of ["credit_card", "credit-card", "CREDIT_CARD", "debit_card", "apple_pay", "pm_custom_8821", "pm-5678"]) {
+      expect(
+        extractAiCenterHints({
+          name: "desk@example.invalid 招商银行信用卡",
+          account: null,
+          cardLast4: null,
+          paymentMethod,
+          website: null,
+          notes: "尾号8821",
+        }),
+        paymentMethod,
+      ).toEqual({
+        email: "desk@example.invalid",
+        cardName: "招商银行信用卡",
+        cardLast4: "8821",
+        platformId: null,
+        plan: null,
+      });
+
+      expect(
+        extractAiCenterHints({
+          name: "Claude Pro",
+          account: null,
+          cardLast4: null,
+          paymentMethod,
+          website: null,
+          notes: "刷中信银行信用卡 尾号 9900",
+        }),
+        `notes fallback for ${paymentMethod}`,
+      ).toEqual({
+        email: null,
+        cardName: "中信银行信用卡",
+        cardLast4: "9900",
+        platformId: "claude",
+        plan: "Pro",
+      });
+    }
+
+    // 没有真实卡名时，不把 credit_card / pm_* 当作卡名，也不把 pm_8821 中的数字误认成卡尾号
+    for (const paymentMethod of ["credit_card", "credit-card", "pm_8821", "pm-5678", "550e8400-e29b-41d4-a716-446655440000"]) {
+      expect(
+        extractAiCenterHints({
+          name: "desk@example.invalid",
+          account: null,
+          cardLast4: null,
+          paymentMethod,
+          website: null,
+          notes: null,
+        }),
+        `email-only with ${paymentMethod}`,
+      ).toEqual({
+        email: "desk@example.invalid",
+        cardName: null,
+        cardLast4: null,
+        platformId: null,
+        plan: null,
+      });
+    }
+
+    // 仅含邮箱（即便邮箱包含平台词）绝不推断平台
+    expect(
+      extractAiCenterHints({
+        name: "claude.pro@example.invalid",
+        account: null,
+        cardLast4: null,
+        paymentMethod: "credit_card",
+        website: null,
+        notes: "chatgpt@gemini.example.invalid",
+      }),
+    ).toEqual({
+      email: "chatgpt@gemini.example.invalid",
+      cardName: null,
+      cardLast4: null,
+      platformId: null,
+      plan: null,
+    });
+  });
+
+  it("handles long notes without @ or adversarial near-email text in linear time", () => {
+    const longNoAt = `${"a".repeat(80_000)} 汇丰银行 尾号 4321`;
+    const start1 = performance.now();
+    const res1 = extractAiCenterHints({
+      name: "自用记录",
+      account: null,
+      cardLast4: null,
+      paymentMethod: "credit_card",
+      website: null,
+      notes: longNoAt,
+    });
+    const elapsed1 = performance.now() - start1;
+    expect(res1).toEqual({
+      email: null,
+      cardName: "汇丰银行",
+      cardLast4: "4321",
+      platformId: null,
+      plan: null,
+    });
+    expect(elapsed1).toBeLessThan(200);
+
+    const adversarialAt = `${"a".repeat(50_000)}@not-a-valid-domain ${"b.".repeat(5_000)} 招行Visa`;
+    const start2 = performance.now();
+    const res2 = extractAiCenterHints({
+      name: "自用记录",
+      account: null,
+      cardLast4: null,
+      paymentMethod: null,
+      website: null,
+      notes: adversarialAt,
+    });
+    const elapsed2 = performance.now() - start2;
+    expect(res2.email).toBeNull();
+    expect(res2.cardName).toBe("招行Visa");
+    expect(elapsed2).toBeLessThan(200);
+  });
+});
+
+describe("sanitizeReadCardLast4", () => {
+  it("accepts only canonical 4-digit strings and rejects dirty values", () => {
+    expect(sanitizeReadCardLast4("0042")).toBe("0042");
+    expect(sanitizeReadCardLast4(" 8821 ")).toBe("8821");
+    expect(sanitizeReadCardLast4(null)).toBeNull();
+    expect(sanitizeReadCardLast4("")).toBeNull();
+    expect(sanitizeReadCardLast4("123")).toBeNull();
+    expect(sanitizeReadCardLast4("12345")).toBeNull();
+    expect(sanitizeReadCardLast4("尾号 8821")).toBeNull();
+    expect(sanitizeReadCardLast4("**** 8821")).toBeNull();
+    expect(sanitizeReadCardLast4("abcd")).toBeNull();
+    expect(sanitizeReadCardLast4("4111 1111 1111 4242")).toBeNull();
   });
 });
 
