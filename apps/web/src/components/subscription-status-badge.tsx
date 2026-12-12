@@ -6,7 +6,7 @@ import { STATUS_LABELS, type SubscriptionStatus } from "@/types/subscription";
 const subscriptionStatusBadgeClassNames = {
   trial: "border-warning/20 bg-warning/10 text-warning-ink",
   active: "border-success/20 bg-success/10 text-success-ink",
-  expired: "border-border bg-muted text-secondary-foreground",
+  expired: "border-destructive/20 bg-destructive/10 text-destructive",
   paused: "border-border bg-muted text-secondary-foreground",
   cancelled: "border-border bg-muted text-secondary-foreground",
 } satisfies Record<SubscriptionStatus, string>;

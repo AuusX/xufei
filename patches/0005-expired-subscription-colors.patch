@@ -1,0 +1,165 @@
+diff --git a/apps/web/src/components/subscription-card.test.tsx b/apps/web/src/components/subscription-card.test.tsx
+index 44c0e715..dddc4f7e 100644
+--- a/apps/web/src/components/subscription-card.test.tsx
++++ b/apps/web/src/components/subscription-card.test.tsx
+@@ -630,17 +630,43 @@ describe("SubscriptionCard", () => {
+   it("renders overdue active subscriptions with the expired status treatment", () => {
+     renderSubscriptionCard({ status: "active", nextBillingDate: assertDateOnly("2026-05-15") });
+ 
+-    const statusBadge = screen.getByText("已过期").closest("div");
+-    const expiredDateText = screen.getByText("已过期 3 天");
+-    const card = statusBadge?.closest(".group");
++    const statusBadge = within(screen.getByTestId("subscription-card-badge-status")).getByText("已过期").closest("div");
++    const expiredDateText = screen.getByTestId("subscription-card-meta-relative-billing");
++    const startDateMeta = screen.getByTestId("subscription-card-meta-start-date");
++    const billingDateMeta = screen.getByTestId("subscription-card-meta-billing-date");
++    const card = screen.getByTestId("subscription-card");
+ 
+-    expect(statusBadge).toHaveClass("bg-muted", "text-secondary-foreground", "border-border");
+-    expect(expiredDateText.closest("div")).toHaveClass("text-card-caption");
+-    expect(card).toHaveClass("border-border", "bg-card", "hover:bg-card-hover");
+-    expect(card).not.toHaveClass("border-destructive/40");
++    expect(statusBadge).toHaveClass("border-destructive/20", "bg-destructive/10", "text-destructive");
++    expect(expiredDateText).toHaveTextContent("已过期 3 天");
++    expect(expiredDateText).toHaveClass("text-destructive");
++    expect(startDateMeta).toHaveClass("text-card-caption");
++    expect(startDateMeta).not.toHaveClass("text-destructive");
++    expect(billingDateMeta).toHaveClass("text-card-caption");
++    expect(billingDateMeta).not.toHaveClass("text-destructive");
++    expect(card).toHaveClass("border-destructive/40", "bg-card", "hover:bg-card-hover");
++    expect(card).not.toHaveClass("border-border");
+     expectMetaFlowItemsInOrder("开始: 2026/5/15", "到期: 2026/5/15", "已过期 3 天");
+   });
+ 
++  it("renders explicit expired subscriptions with red badge, border, and relative date cues", () => {
++    renderSubscriptionCard({ status: "expired", nextBillingDate: assertDateOnly("2026-05-20") });
++
++    const statusBadge = within(screen.getByTestId("subscription-card-badge-status")).getByText("已过期").closest("div");
++    const relativeBilling = screen.getByTestId("subscription-card-meta-relative-billing");
++    const startDateMeta = screen.getByTestId("subscription-card-meta-start-date");
++    const billingDateMeta = screen.getByTestId("subscription-card-meta-billing-date");
++    const card = screen.getByTestId("subscription-card");
++
++    expect(statusBadge).toHaveClass("border-destructive/20", "bg-destructive/10", "text-destructive");
++    expect(relativeBilling).toHaveTextContent("已过期");
++    expect(relativeBilling).toHaveClass("text-destructive");
++    expect(startDateMeta).toHaveClass("text-card-caption");
++    expect(billingDateMeta).toHaveClass("text-card-caption");
++    expect(card).toHaveClass("border-destructive/40", "bg-card", "hover:bg-card-hover");
++    expect(card).not.toHaveClass("border-border", "border-warning/40");
++    expectMetaFlowItemsInOrder("开始: 2026/5/15", "到期: 2026/5/20", "已过期");
++  });
++
+   it.each(["active", "trial", "expired", "paused", "cancelled"] as const)(
+     "keeps the selected surface and hover feedback for %s subscriptions even near a billing date",
+     (status) => {
+@@ -653,16 +679,38 @@ describe("SubscriptionCard", () => {
+       const card = screen.getByTestId("subscription-card");
+       expect(card).toHaveAttribute("aria-checked", "true");
+       expect(card).toHaveClass("border-primary", "bg-card-selected", "hover:bg-card-selected");
+-      expect(card).not.toHaveClass("border-warning/40");
++      expect(card).not.toHaveClass("border-warning/40", "border-destructive/40");
+       expect(within(card).getByRole("button", { name: "更多操作" })).toBeEnabled();
+     },
+   );
+ 
++  it("keeps the selected surface priority over expired borders for overdue active subscriptions", () => {
++    renderSubscriptionCard(
++      { status: "active", nextBillingDate: assertDateOnly("2026-05-15") },
++      {},
++      { selectionMode: true, selected: true },
++    );
++
++    const card = screen.getByTestId("subscription-card");
++    const statusBadge = within(screen.getByTestId("subscription-card-badge-status")).getByText("已过期").closest("div");
++    const relativeBilling = screen.getByTestId("subscription-card-meta-relative-billing");
++
++    expect(card).toHaveClass("border-primary", "bg-card-selected", "hover:bg-card-selected");
++    expect(card).not.toHaveClass("border-destructive/40");
++    expect(statusBadge).toHaveClass("border-destructive/20", "bg-destructive/10", "text-destructive");
++    expect(relativeBilling).toHaveClass("text-destructive");
++  });
++
+   it("does not render relative renewal days for overdue paused subscriptions", () => {
+     renderSubscriptionCard({ status: "paused", nextBillingDate: assertDateOnly("2026-05-12") });
+     const metaFlow = screen.getByTestId("subscription-card-meta-flow");
++    const statusBadge = screen.getByText("已暂停").closest("div");
++    const card = screen.getByTestId("subscription-card");
+ 
+-    expect(screen.getByText("已暂停")).toBeInTheDocument();
++    expect(statusBadge).toHaveClass("border-border", "bg-muted", "text-secondary-foreground");
++    expect(statusBadge).not.toHaveClass("text-destructive");
++    expect(card).toHaveClass("border-border", "bg-card", "hover:bg-card-hover");
++    expect(card).not.toHaveClass("border-destructive/40");
+     expectMetaFlowItemsInOrder("开始: 2026/5/15", "到期: 2026/5/12");
+     expect(within(metaFlow).queryByText("-6 天后续费")).not.toBeInTheDocument();
+     expect(within(metaFlow).queryByText("已过期 6 天")).not.toBeInTheDocument();
+@@ -680,8 +728,13 @@ describe("SubscriptionCard", () => {
+   it("does not render relative renewal days for overdue cancelled subscriptions", () => {
+     renderSubscriptionCard({ status: "cancelled", nextBillingDate: assertDateOnly("2026-05-12") });
+     const metaFlow = screen.getByTestId("subscription-card-meta-flow");
++    const statusBadge = screen.getByText("已取消").closest("div");
++    const card = screen.getByTestId("subscription-card");
+ 
+-    expect(screen.getByText("已取消")).toBeInTheDocument();
++    expect(statusBadge).toHaveClass("border-border", "bg-muted", "text-secondary-foreground");
++    expect(statusBadge).not.toHaveClass("text-destructive");
++    expect(card).toHaveClass("border-border", "bg-card", "hover:bg-card-hover");
++    expect(card).not.toHaveClass("border-destructive/40");
+     expectMetaFlowItemsInOrder("开始: 2026/5/15", "到期: 2026/5/12");
+     expect(within(metaFlow).queryByText("-6 天后续费")).not.toBeInTheDocument();
+     expect(within(metaFlow).queryByText("已过期 6 天")).not.toBeInTheDocument();
+diff --git a/apps/web/src/components/subscription-card.tsx b/apps/web/src/components/subscription-card.tsx
+index bfe80467..1649a767 100644
+--- a/apps/web/src/components/subscription-card.tsx
++++ b/apps/web/src/components/subscription-card.tsx
+@@ -115,7 +115,7 @@ const DEFAULT_BADGE_COLOR = "hsl(var(--primary))";
+ const CARD_ACTION_MENU_CONTENT_CLASSNAME = "pointer-events-auto w-max min-w-40";
+ const CARD_ACTION_MENU_ITEM_CLASSNAME = "gap-2.5 px-2.5 py-2 text-sm whitespace-nowrap";
+ 
+-type SubscriptionCardMetaTone = "muted" | "warning";
++type SubscriptionCardMetaTone = "muted" | "warning" | "destructive";
+ 
+ type SubscriptionCardMetaItem = {
+   key: string;
+@@ -129,6 +129,7 @@ type SubscriptionCardMetaItem = {
+ const metaToneClassNames = {
+   muted: "text-card-caption",
+   warning: "text-warning-ink",
++  destructive: "text-destructive",
+ } satisfies Record<SubscriptionCardMetaTone, string>;
+ 
+ function SubscriptionCardMetaToken({ item }: { item: SubscriptionCardMetaItem }) {
+@@ -271,7 +272,7 @@ function SubscriptionCardComponent({
+       ? t("subscription.card.renewsToday")
+       : t("subscription.card.renewsInDays", { days: daysUntilRenewal });
+   })();
+-  const billingStatusTone: SubscriptionCardMetaTone = isRenewingSoon ? "warning" : "muted";
++  const billingStatusTone: SubscriptionCardMetaTone = isExpired ? "destructive" : isRenewingSoon ? "warning" : "muted";
+   const paymentConfig = subscription.paymentMethod ? paymentMethodByValue.get(subscription.paymentMethod) : undefined;
+   const paymentMethodLabel = subscription.paymentMethod
+     ? paymentConfig
+@@ -385,8 +386,9 @@ function SubscriptionCardComponent({
+         "group relative h-full overflow-hidden rounded-xl border border-border bg-card p-5 shadow-card transition-colors hover:bg-card-hover",
+         onViewDetails && "cursor-pointer",
+         selectionMode && "cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-card-focus",
++        isExpired && "border-destructive/40",
+         (isRenewingSoon || isTrialEndingSoon) && "border-warning/40",
+-        // 临期与选择可同时成立，选中卡面优先，日期和徽标继续表达业务状态。
++        // 过期、临期与选择可同时成立，选中卡面优先，日期和徽标继续表达业务状态。
+         selectionMode && selected && "border-primary bg-card-selected ring-1 ring-primary/40 hover:bg-card-selected",
+       )}
+     >
+diff --git a/apps/web/src/components/subscription-status-badge.tsx b/apps/web/src/components/subscription-status-badge.tsx
+index a80a010c..8d14f169 100644
+--- a/apps/web/src/components/subscription-status-badge.tsx
++++ b/apps/web/src/components/subscription-status-badge.tsx
+@@ -6,7 +6,7 @@ import { STATUS_LABELS, type SubscriptionStatus } from "@/types/subscription";
+ const subscriptionStatusBadgeClassNames = {
+   trial: "border-warning/20 bg-warning/10 text-warning-ink",
+   active: "border-success/20 bg-success/10 text-success-ink",
+-  expired: "border-border bg-muted text-secondary-foreground",
++  expired: "border-destructive/20 bg-destructive/10 text-destructive",
+   paused: "border-border bg-muted text-secondary-foreground",
+   cancelled: "border-border bg-muted text-secondary-foreground",
+ } satisfies Record<SubscriptionStatus, string>;
