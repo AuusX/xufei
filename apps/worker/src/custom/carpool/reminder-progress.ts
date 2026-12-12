@@ -58,8 +58,8 @@ export interface DueCarpoolMember {
   email: string | null;
   expiry: string;
   days: number;
-  // 乐观并发快照字段：发送成功后仅当该成员元数据未被并发续费/修改且仍为 active 才写回 reminded_for。
-  snapshotUpdatedAt: string;
+  // 乐观并发快照字段：发送成功后仅当该成员到期计划未变、reminded_for 未被并发写入新值且仍为 active 才写回 reminded_for。
+  snapshotRemindedFor: string | null;
   snapshotExpiryDate: string | null;
   snapshotJoinDate: string | null;
   snapshotAutoCalcExpiry: number;
@@ -356,8 +356,11 @@ export async function removeDisabledCarpoolProgress(
 
 /**
  * 单条 SQL 批量提交本批次的 `reminded_for`，并带乐观并发守卫：
- * 若期间成员被并发续费、改期或暂停（`status`/`updated_at`/`expiry_date`/`join_date`/`auto_calc_expiry`/`billing_cycle`/`custom_days` 任一变化），
- * 该成员行自动跳过，不覆盖续费清零后的 `reminded_for`。
+ * - 不依赖 `updated_at` 完全相等：发送进行中用户仅改微信/邮箱/账号或编辑同车其他成员时，
+ *   `saveCarpoolMembers` 会推进整车成员的 `updated_at`，但相同成员相同到期日仍应正常落盘 `reminded_for`，
+ *   避免本窗口因变更唤醒后重复推送；
+ * - 若期间成员被并发续费、改期、暂停/过期，或 `reminded_for` 已被并发写入其他值（防覆盖新 `reminded_for`），
+ *   该成员行自动跳过。
  */
 export function buildMarkRemindedBatchStatement(
   env: Env,
@@ -369,7 +372,7 @@ export function buildMarkRemindedBatchStatement(
       subId: item.subId,
       memberId: item.memberId,
       expiry: item.expiry,
-      updatedAt: item.snapshotUpdatedAt,
+      remindedFor: item.snapshotRemindedFor,
       expiryDate: item.snapshotExpiryDate,
       joinDate: item.snapshotJoinDate,
       autoCalcExpiry: item.snapshotAutoCalcExpiry,
@@ -393,12 +396,23 @@ export function buildMarkRemindedBatchStatement(
          FROM json_each(?) AS j
          WHERE json_extract(j.value, '$.subId') = carpool_member_meta.subscription_id
            AND json_extract(j.value, '$.memberId') = carpool_member_meta.member_id
-           AND carpool_member_meta.updated_at IS json_extract(j.value, '$.updatedAt')
-           AND carpool_member_meta.expiry_date IS json_extract(j.value, '$.expiryDate')
-           AND carpool_member_meta.join_date IS json_extract(j.value, '$.joinDate')
+           AND carpool_member_meta.reminded_for IS json_extract(j.value, '$.remindedFor')
            AND COALESCE(carpool_member_meta.auto_calc_expiry, 0) = json_extract(j.value, '$.autoCalcExpiry')
-           AND COALESCE(carpool_member_meta.billing_cycle, 'monthly') = json_extract(j.value, '$.billingCycle')
-           AND carpool_member_meta.custom_days IS json_extract(j.value, '$.customDays')
+           AND (
+             (
+               json_extract(j.value, '$.autoCalcExpiry') = 0
+               AND carpool_member_meta.expiry_date IS json_extract(j.value, '$.expiryDate')
+             )
+             OR (
+               json_extract(j.value, '$.autoCalcExpiry') = 1
+               AND carpool_member_meta.join_date IS json_extract(j.value, '$.joinDate')
+               AND COALESCE(carpool_member_meta.billing_cycle, 'monthly') = json_extract(j.value, '$.billingCycle')
+               AND (
+                 COALESCE(carpool_member_meta.billing_cycle, 'monthly') != 'custom'
+                 OR carpool_member_meta.custom_days IS json_extract(j.value, '$.customDays')
+               )
+             )
+           )
        )`,
   ).bind(payload, userId, payload);
 }
@@ -504,12 +518,12 @@ export async function loadNextDueCarpoolBatch(
           email: meta.email ?? null,
           expiry: effectiveExpiry,
           days,
-          snapshotUpdatedAt: meta.updated_at,
+          snapshotRemindedFor: meta.reminded_for ?? null,
           snapshotExpiryDate: meta.expiry_date ?? null,
           snapshotJoinDate: meta.join_date ?? null,
           snapshotAutoCalcExpiry: autoCalcExpiry ? 1 : 0,
           snapshotBillingCycle: billingCycle,
-          snapshotCustomDays: meta.custom_days ?? null,
+          snapshotCustomDays: billingCycle === "custom" ? (meta.custom_days ?? null) : null,
         });
         if (due.length > CARPOOL_MAX_MEMBERS_PER_MESSAGE) break;
       }

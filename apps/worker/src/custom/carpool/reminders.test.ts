@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCronTick } from "../../cron";
 import { listCarpoolNotificationLog } from "./notification-store";
 import { sendCarpoolTestNotification } from "./reminders";
+import { renewCarpoolMember, saveCarpoolMembers } from "./store";
 import {
   createCarpoolReminderFixture,
   installLocalWebhookFetchMock,
@@ -443,6 +444,166 @@ describe("carpool reminders rules, formats, deduplication, and safety guards", (
       expect(readRemindedMap(fixture.db, "usr-d1-fail").get("sub-d1:m1")).toBeNull();
       const progress = fixture.db.prepare("SELECT state, claim_token FROM carpool_reminder_progress WHERE user_id = ?").get("usr-d1-fail");
       expect(progress).toMatchObject({ state: "idle", claim_token: null });
+    } finally {
+      fixture.db.close();
+      mockFetch.restore();
+    }
+  });
+
+  it("does not duplicate reminders when saveCarpoolMembers updates unrelated contact/account fields during webhook delivery", async () => {
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const mockFetch = installLocalWebhookFetchMock();
+    const fixture = await createCarpoolReminderFixture();
+    try {
+      const t0900 = new Date("2026-09-08T09:00:00.000Z");
+      vi.useFakeTimers();
+      vi.setSystemTime(t0900);
+
+      seedUser(fixture.db, { id: "usr-contact-race", timezone: "UTC", carpoolWebhook: { enabled: true } });
+      await seedCarpoolSubscription(fixture, {
+        userId: "usr-contact-race",
+        subId: "sub-contact",
+        name: "GPT Team",
+        now: t0900,
+        members: [
+          { id: "m-manual", name: "Alice", expiryDate: "2026-09-10", reminderDays: 3, wechat: "old_wx", email: "old@example.test" },
+          { id: "m-auto", name: "Bob", joinDate: "2026-08-10", expiryDate: null, autoCalcExpiry: true, billingCycle: "monthly", reminderDays: 3, wechat: "bob_wx" },
+        ],
+      });
+
+      const subBefore = fixture.db.prepare("SELECT updated_at FROM subscriptions WHERE id = 'sub-contact'").get() as { updated_at: string };
+      let editedInFlight = false;
+      mockFetch.setWebhookHandler(async () => {
+        if (!editedInFlight) {
+          editedInFlight = true;
+          // 模拟发送进行中用户通过真实 saveCarpoolMembers 仅改微信、邮箱和车辆账号（会推进全部成员的 updated_at）
+          const saved = await saveCarpoolMembers(fixture.env, "usr-contact-race", "sub-contact", {
+            expectedUpdatedAt: subBefore.updated_at,
+            enabled: true,
+            splitMode: "equal",
+            account: "new-gpt-account@example.test",
+            cardLast4: "4242",
+            members: [
+              {
+                id: "m-manual",
+                name: "Alice",
+                expiryDate: "2026-09-10",
+                status: "active",
+                billingCycle: "monthly",
+                autoCalcExpiry: false,
+                reminderDays: 3,
+                wechat: "new_wx",
+                email: "new@example.test",
+              },
+              {
+                id: "m-auto",
+                name: "Bob",
+                joinDate: "2026-08-10",
+                status: "active",
+                billingCycle: "monthly",
+                autoCalcExpiry: true,
+                reminderDays: 3,
+                wechat: "bob_wx_2",
+              },
+            ],
+          });
+          expect(saved.ok).toBe(true);
+        }
+        return new Response("ok", { status: 200 });
+      });
+
+      await runCronTick(fixture.env, t0900);
+      expect(mockFetch.requests).toHaveLength(1);
+      // 发送已成功且到期日未变：即便 updated_at 已推进，也必须记录 reminded_for
+      const remindedAfterFirst = readRemindedMap(fixture.db, "usr-contact-race");
+      expect(remindedAfterFirst.get("sub-contact:m-manual")).toBe("2026-09-10");
+      expect(remindedAfterFirst.get("sub-contact:m-auto")).toBe("2026-09-10");
+
+      // 下一分钟同一 09:00 窗口内：claimCarpoolReminderAccount 因 updated_at 变更唤醒，但绝不能重复推送
+      const t0901 = new Date("2026-09-08T09:01:00.000Z");
+      vi.setSystemTime(t0901);
+      await runCronTick(fixture.env, t0901);
+      expect(mockFetch.requests).toHaveLength(1);
+    } finally {
+      fixture.db.close();
+      mockFetch.restore();
+    }
+  });
+
+  it("still protects concurrent renewal, reschedule, pause, and newer reminded_for while allowing unrelated contact edits", async () => {
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const mockFetch = installLocalWebhookFetchMock();
+    const fixture = await createCarpoolReminderFixture();
+    try {
+      const t0900 = new Date("2026-09-08T09:00:00.000Z");
+      vi.useFakeTimers();
+      vi.setSystemTime(t0900);
+
+      seedUser(fixture.db, { id: "usr-guards", timezone: "UTC", carpoolWebhook: { enabled: true } });
+      await seedCarpoolSubscription(fixture, {
+        userId: "usr-guards",
+        subId: "sub-guards",
+        now: t0900,
+        members: [
+          { id: "m-contact", name: "ContactOnly", expiryDate: "2026-09-10", reminderDays: 3, wechat: "w1" },
+          { id: "m-reschedule", name: "Rescheduled", expiryDate: "2026-09-10", reminderDays: 3 },
+          { id: "m-auto-resched", name: "AutoResched", joinDate: "2026-08-10", autoCalcExpiry: true, billingCycle: "monthly", reminderDays: 3 },
+          { id: "m-paused", name: "PausedInFlight", expiryDate: "2026-09-10", reminderDays: 3 },
+          { id: "m-newer-reminded", name: "NewerReminded", expiryDate: "2026-09-10", reminderDays: 3, remindedFor: "2026-08-10" },
+        ],
+      });
+      await seedCarpoolSubscription(fixture, {
+        userId: "usr-guards",
+        subId: "sub-renew",
+        now: t0900,
+        members: [
+          { id: "m-renew", name: "RenewedReal", expiryDate: "2026-09-10", reminderDays: 3 },
+        ],
+      });
+
+      const subGuards = fixture.db.prepare("SELECT updated_at FROM subscriptions WHERE id = 'sub-guards'").get() as { updated_at: string };
+      const subRenew = fixture.db.prepare("SELECT updated_at FROM subscriptions WHERE id = 'sub-renew'").get() as { updated_at: string };
+
+      mockFetch.setWebhookHandler(async () => {
+        // 1. 真实 saveCarpoolMembers：同时含无关改联系方式、手动改期、自动算期改期、暂停
+        const saved = await saveCarpoolMembers(fixture.env, "usr-guards", "sub-guards", {
+          expectedUpdatedAt: subGuards.updated_at,
+          enabled: true,
+          splitMode: "equal",
+          members: [
+            { id: "m-contact", name: "ContactOnly", expiryDate: "2026-09-10", status: "active", billingCycle: "monthly", autoCalcExpiry: false, reminderDays: 3, wechat: "w2" },
+            { id: "m-reschedule", name: "Rescheduled", expiryDate: "2026-09-12", status: "active", billingCycle: "monthly", autoCalcExpiry: false, reminderDays: 3 },
+            { id: "m-auto-resched", name: "AutoResched", joinDate: "2026-08-15", status: "active", billingCycle: "monthly", autoCalcExpiry: true, reminderDays: 3 },
+            { id: "m-paused", name: "PausedInFlight", expiryDate: "2026-09-10", status: "paused", billingCycle: "monthly", autoCalcExpiry: false, reminderDays: 3 },
+            { id: "m-newer-reminded", name: "NewerReminded", expiryDate: "2026-09-10", status: "active", billingCycle: "monthly", autoCalcExpiry: false, reminderDays: 3 },
+          ],
+        });
+        expect(saved.ok).toBe(true);
+
+        // 2. 真实 renewCarpoolMember：并发续费推进到期日并清零 reminded_for
+        const renewed = await renewCarpoolMember(fixture.env, "usr-guards", "sub-renew", "m-renew", {
+          expectedUpdatedAt: subRenew.updated_at,
+        });
+        expect(renewed.ok).toBe(true);
+
+        // 3. 并发写入更新的 reminded_for（例如其他路径已登记更新的到期日），绝不得被回写覆盖成旧到期日
+        fixture.db.prepare(
+          `UPDATE carpool_member_meta SET reminded_for = '2026-10-10'
+           WHERE user_id = 'usr-guards' AND subscription_id = 'sub-guards' AND member_id = 'm-newer-reminded'`,
+        ).run();
+
+        return new Response("ok", { status: 200 });
+      });
+
+      await runCronTick(fixture.env, t0900);
+
+      const reminded = readRemindedMap(fixture.db, "usr-guards");
+      expect(reminded.get("sub-guards:m-contact")).toBe("2026-09-10");
+      expect(reminded.get("sub-guards:m-reschedule")).toBeNull();
+      expect(reminded.get("sub-guards:m-auto-resched")).toBeNull();
+      expect(reminded.get("sub-guards:m-paused")).toBeNull();
+      expect(reminded.get("sub-guards:m-newer-reminded")).toBe("2026-10-10");
+      expect(reminded.get("sub-renew:m-renew")).toBeNull();
     } finally {
       fixture.db.close();
       mockFetch.restore();

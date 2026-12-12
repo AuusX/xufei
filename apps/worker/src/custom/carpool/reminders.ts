@@ -242,20 +242,25 @@ async function processClaimedCarpoolUser(
 
   const today = dateOnlyInZone(now, timezone);
   const windowEndUtc = currentLocalHourEndUtc(now, timezone, REMIND_HOUR);
+  const samePass =
+    (claim.state === "active" || claim.state === "cooldown")
+    && claim.local_date === today
+    && claim.time_zone === timezone;
 
   // 检查 30 分钟失败冷却（仅看定时提醒失败，忽略手动测试推送）。
   const progressCooldownUntil = claim.cooldown_until_utc && claim.cooldown_until_utc > nowIso ? claim.cooldown_until_utc : null;
   const logCooldownUntil = progressCooldownUntil ?? await getReminderFailureCooldownUntil(businessEnv, claim.user_id, now, FAILURE_COOLDOWN_MS);
   if (logCooldownUntil) {
     const resumeInWindow = logCooldownUntil < windowEndUtc;
+    const keepCursor = resumeInWindow && samePass;
     await progressEnv.DB.batch([
       carpoolClaimGuard(progressEnv, claim, false),
       carpoolCheckpointStatement(progressEnv, claim, {
         state: "cooldown",
-        localDate: resumeInWindow && claim.local_date === today ? today : "",
+        localDate: keepCursor ? today : "",
         timeZone: timezone,
-        cursorSubId: resumeInWindow && claim.local_date === today ? claim.cursor_sub_id : "",
-        cursorMemberId: resumeInWindow && claim.local_date === today ? claim.cursor_member_id : "",
+        cursorSubId: keepCursor ? claim.cursor_sub_id : "",
+        cursorMemberId: keepCursor ? claim.cursor_member_id : "",
         cooldownUntilUtc: logCooldownUntil,
         nextCheckAtUtc: resumeInWindow ? logCooldownUntil : nextNineUtc,
         windowEndUtc,
@@ -265,7 +270,6 @@ async function processClaimedCarpoolUser(
     return "processed";
   }
 
-  const samePass = claim.state === "active" && claim.local_date === today && claim.time_zone === timezone;
   const startSubId = samePass ? claim.cursor_sub_id : "";
   const startMemberId = samePass ? claim.cursor_member_id : "";
   const loaded = await loadNextDueCarpoolBatch(businessEnv, claim.user_id, today, startSubId, startMemberId, budget);

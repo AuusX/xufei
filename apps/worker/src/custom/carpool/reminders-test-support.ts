@@ -239,6 +239,53 @@ export async function seedCarpoolSubscription(
   }
 }
 
+export interface SqlCounterHandle {
+  db: D1Database;
+  getCount: () => number;
+  reset: () => void;
+}
+
+/** 统计底层 D1Database 实际执行的 SQL 条数（batch 按语句数逐条计入，用于校验预算日志不漏报、不双计）。 */
+export function createCountingD1(database: D1Database): SqlCounterHandle {
+  let count = 0;
+  const originals = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
+  const wrap = (statement: D1PreparedStatement): D1PreparedStatement => {
+    const proxy = new Proxy(statement, {
+      get(target, property) {
+        if (property === "bind") return (...values: unknown[]) => wrap(target.bind(...values));
+        if (property === "all" || property === "first" || property === "run" || property === "raw") {
+          return (...args: unknown[]) => {
+            count += 1;
+            return Reflect.apply(target[property], target, args) as unknown;
+          };
+        }
+        return Reflect.get(target, property) as unknown;
+      },
+    });
+    originals.set(proxy, statement);
+    return proxy;
+  };
+  const db = new Proxy(database, {
+    get(target, property) {
+      if (property === "prepare") return (sql: string) => wrap(target.prepare(sql));
+      if (property === "batch") {
+        return (statements: D1PreparedStatement[]) => {
+          count += statements.length;
+          return target.batch(statements.map((statement) => originals.get(statement) ?? statement));
+        };
+      }
+      return Reflect.get(target, property) as unknown;
+    },
+  });
+  return {
+    db,
+    getCount: () => count,
+    reset: () => {
+      count = 0;
+    },
+  };
+}
+
 export function readRemindedMap(db: DatabaseSync, userId: string): Map<string, string | null> {
   const rows = db.prepare(`SELECT subscription_id, member_id, reminded_for FROM carpool_member_meta WHERE user_id = ?`).all(userId) as Array<{
     subscription_id: string;

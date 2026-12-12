@@ -1,21 +1,52 @@
 diff --git a/apps/worker/src/cron.ts b/apps/worker/src/cron.ts
-index 91522a0f..690ed148 100644
+index 91522a0f..8d2a842f 100644
 --- a/apps/worker/src/cron.ts
 +++ b/apps/worker/src/cron.ts
-@@ -8,10 +8,21 @@ import { collectCloudBackupStaging } from "./cloud-backup-staging";
+@@ -8,10 +8,52 @@ import { collectCloudBackupStaging } from "./cloud-backup-staging";
  import { planAutoRenewalPage } from "./subscription-renewal";
  import { getSubscriptionSchedulerState } from "./subscription-scheduler-state";
  import { addDays, dateOnlyInZone, scheduleOccurrence } from "./notification-schedule";
-+import { runCarpoolOrphanCleanupSafe, runCarpoolReminderTickSafe, shouldPrioritizeCarpool } from "./custom/carpool/reminders";
++import {
++  runCarpoolOrphanCleanupSafe,
++  runCarpoolReminderTickSafe,
++  shouldPrioritizeCarpool,
++  type CarpoolCronTickResult,
++} from "./custom/carpool/reminders";
  import type { Env } from "./types";
  
  export async function runCronTick(env: Env, now = new Date()): Promise<void> {
    const budget = new CronBudget();
 +  const carpoolFirst = shouldPrioritizeCarpool(now);
++  const summary: { upstreamPhase: string; carpoolOutcome: CarpoolCronTickResult["outcome"] | "skipped" } = {
++    upstreamPhase: "skipped",
++    carpoolOutcome: "skipped",
++  };
++  try {
++    await runCronTickWithBudget(env, now, budget, carpoolFirst, summary);
++  } finally {
++    // 全 tick 最终资源总计：在奇偶顺序、拼车提醒与孤儿行清理全部结束后发出，避免偶数分钟漏报或双计。
++    console.info("cron_tick_resources", {
++      event: "cron_tick_resources",
++      order: carpoolFirst ? "carpool_first" : "upstream_first",
++      upstreamPhase: summary.upstreamPhase,
++      carpoolOutcome: summary.carpoolOutcome,
++      ...budget.used,
++    });
++  }
++}
++
++async function runCronTickWithBudget(
++  env: Env,
++  now: Date,
++  budget: CronBudget,
++  carpoolFirst: boolean,
++  summary: { upstreamPhase: string; carpoolOutcome: CarpoolCronTickResult["outcome"] | "skipped" },
++): Promise<void> {
 +  let carpoolSchemaReady = false;
 +  if (carpoolFirst) {
 +    const carpool = await runCarpoolReminderTickSafe(env, now, budget, { allowIdleOrphanCleanup: false });
 +    carpoolSchemaReady = carpool.schemaReady;
++    summary.carpoolOutcome = carpool.outcome;
 +    if (carpool.didWork) {
 +      console.info("cron_resources", { event: "cron_resources", phase: "carpool", ...budget.used });
 +      return;
@@ -24,7 +55,7 @@ index 91522a0f..690ed148 100644
    const progressEnv = { ...env, DB: budget.database(env.DB) };
    // 业务不能花掉释放租约/提交进度的三条SQL（含provider游标）；外发前另行预留完整结果所需语句。
    const businessEnv = { ...env, DB: budget.database(env.DB, 3) };
-@@ -25,36 +36,37 @@ export async function runCronTick(env: Env, now = new Date()): Promise<void> {
+@@ -25,42 +67,51 @@ export async function runCronTick(env: Env, now = new Date()): Promise<void> {
      }
      await enqueueDueCronAccounts(progressEnv, now);
      claim = await claimCronAccount(progressEnv, now);
@@ -91,16 +122,20 @@ index 91522a0f..690ed148 100644
      }
    } catch (error) {
      // 平台日志只记录固定阶段和错误类型；provider正文、账号配置和密钥不进入Cron诊断。
-@@ -63,4 +75,10 @@ export async function runCronTick(env: Env, now = new Date()): Promise<void> {
+     console.error("scheduled_phase_failed", { event: "scheduled_phase_failed", phase: claim?.phase ?? "claim", error: { name: error instanceof Error ? error.name : "Error" } });
+     if (claim) await releaseCronClaim(progressEnv, claim);
    } finally {
-     console.info("cron_resources", { event: "cron_resources", phase: claim?.phase ?? "idle", ...budget.used });
-   }
+-    console.info("cron_resources", { event: "cron_resources", phase: claim?.phase ?? "idle", ...budget.used });
++    summary.upstreamPhase = claim?.phase ?? "idle";
++    console.info("cron_resources", { event: "cron_resources", phase: summary.upstreamPhase, ...budget.used });
++  }
 +  if (!carpoolFirst) {
-+    await runCarpoolReminderTickSafe(env, now, budget, { allowIdleOrphanCleanup: true });
++    const carpool = await runCarpoolReminderTickSafe(env, now, budget, { allowIdleOrphanCleanup: true });
++    summary.carpoolOutcome = carpool.outcome;
 +  } else if (carpoolSchemaReady) {
 +    // carpoolFirst 检查时没有待发提醒，已让位给上游；上游结束后若预算充足再顺带限量回收孤儿行。
 +    await runCarpoolOrphanCleanupSafe(env, budget);
-+  }
+   }
  }
 diff --git a/apps/worker/src/index.ts b/apps/worker/src/index.ts
 index 02acd9cf..efe86729 100644
