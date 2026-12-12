@@ -53,8 +53,8 @@ export interface CarpoolSubscription {
   collectionReminderEnabled?: boolean;
   splitMode: CarpoolSplitMode;
   members: CarpoolMember[];
-  /** 你自己承担的月均份额。 */
-  yourShare: number;
+  /** 你自己承担的月均份额；跨币种时后端无汇率源返回 null，由前端按实时汇率折算。 */
+  yourShare: number | null;
 }
 
 export interface CarpoolPlanStats {

@@ -24,15 +24,34 @@ const toastMocks = vi.hoisted(() => ({
   error: vi.fn(),
 }));
 
-const RATES_TO_CNY: Record<string, number> = { CNY: 1, USD: 7.2, EUR: 7.6 };
+const DEFAULT_RATES: Record<string, number> = {
+  USD: 1,
+  CNY: 7.2,
+  EUR: 7.2 / 7.6,
+};
+
+const exchangeRatesState = vi.hoisted(() => ({
+  rates: {
+    USD: 1,
+    CNY: 7.2,
+    EUR: 7.2 / 7.6,
+  } as Record<string, number>,
+  error: null as string | null,
+}));
 
 vi.mock("@/components/header", () => ({ Header: () => <div data-testid="header" /> }));
 vi.mock("@/custom/carpool/notification-dialog", () => ({ NotificationDialog: () => null }));
 vi.mock("@/hooks/use-exchange-rates", () => ({
   useExchangeRates: () => ({
-    convert: (amount: number, from: string, to: string) =>
-      (amount * (RATES_TO_CNY[from] ?? 1)) / (RATES_TO_CNY[to] ?? 1),
-    error: null,
+    rates: exchangeRatesState.rates,
+    // 复刻真实 useExchangeRates().convert 缺币种按 || 1 兜底的行为，验证页面侧不会显示 1:1 错账。
+    convert: (amount: number, from: string, to: string) => {
+      if (from === to) return amount;
+      const fromRate = exchangeRatesState.rates[from] || 1;
+      const toRate = exchangeRatesState.rates[to] || 1;
+      return (amount / fromRate) * toRate;
+    },
+    error: exchangeRatesState.error,
   }),
 }));
 vi.mock("@/components/ui/sonner", () => ({ toast: toastMocks }));
@@ -114,6 +133,8 @@ function renderPage() {
 
 describe("CarpoolPage draft version freeze, conflict preservation, and cache invalidation", () => {
   beforeEach(() => {
+    exchangeRatesState.rates = { ...DEFAULT_RATES };
+    exchangeRatesState.error = null;
     const summary: CarpoolPlanSummary = {
       id: PLAN_ID,
       name: "TEAM 计划",
@@ -409,5 +430,271 @@ describe("CarpoolPage draft version freeze, conflict preservation, and cache inv
     const warningText = await screen.findByText(/同时关闭该订阅已开启的家庭收款提醒/);
     expect(warningText).toHaveTextContent("保留提前天数");
     expect(warningText).toHaveTextContent("订阅页手动打开");
+  });
+
+  it("converts cross-currency and CNY-paid member receivables on cards to subscription currency with proper rounding and floor", async () => {
+    // 1. 30 USD - 10 EUR（76/7.2 USD ≈ 10.5556 USD）=> 19.44 USD/月（绝不能是 20.00 USD/月）
+    const crossEurSub = makeSubscription({
+      id: "sub_eur",
+      name: "Cross EUR Car",
+      currency: "USD",
+      price: 30,
+      splitMode: "custom",
+      yourShare: null,
+      members: [
+        {
+          id: "m_eur",
+          name: "Alice",
+          currency: "EUR",
+          customAmount: 10,
+          amount: 10,
+          joinDate: null,
+          expiryDate: "2026-10-01",
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: "2026-10-01",
+          reminderDays: 5,
+          wechat: null,
+          email: null,
+          amountCny: null,
+          monthlyAmountCny: null,
+          collectible: true,
+        },
+      ],
+    });
+
+    // 2. 30 USD 订阅，实付人民币 72 CNY（优先于成员币种 EUR 10）=> 72/7.2 = 10 USD => 你承担 20.00 USD/月
+    //    外加一位实付 0 CNY 的车友（优先 monthlyAmountCny=0，不扣 customAmount=10）
+    const cnyPaidSub = makeSubscription({
+      id: "sub_cny_paid",
+      name: "CNY Paid Car",
+      currency: "USD",
+      price: 30,
+      splitMode: "custom",
+      yourShare: null,
+      members: [
+        {
+          id: "m_cny_72",
+          name: "Bob",
+          currency: "EUR",
+          customAmount: 10,
+          amount: 10,
+          joinDate: null,
+          expiryDate: "2026-10-01",
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: "2026-10-01",
+          reminderDays: 5,
+          wechat: null,
+          email: null,
+          amountCny: 72,
+          monthlyAmountCny: 72,
+          collectible: true,
+        },
+        {
+          id: "m_cny_0",
+          name: "Charlie",
+          currency: "EUR",
+          customAmount: 10,
+          amount: 10,
+          joinDate: null,
+          expiryDate: "2026-10-01",
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: "2026-10-01",
+          reminderDays: 5,
+          wechat: null,
+          email: null,
+          amountCny: 0,
+          monthlyAmountCny: 0,
+          collectible: true,
+        },
+      ],
+    });
+
+    // 3. 10 USD 订阅，20 EUR 车友超额覆盖 => 下限截断 0.00 USD/月
+    const floorSub = makeSubscription({
+      id: "sub_floor",
+      name: "Floor Car",
+      currency: "USD",
+      price: 10,
+      splitMode: "custom",
+      yourShare: null,
+      members: [
+        {
+          id: "m_over",
+          name: "Dave",
+          currency: "EUR",
+          customAmount: 20,
+          amount: 20,
+          joinDate: null,
+          expiryDate: "2026-10-01",
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: "2026-10-01",
+          reminderDays: 5,
+          wechat: null,
+          email: null,
+          amountCny: null,
+          monthlyAmountCny: null,
+          collectible: true,
+        },
+      ],
+    });
+
+    const detail: CarpoolPlanDetail = {
+      id: PLAN_ID,
+      name: "跨币种计划",
+      stats: { totalCars: 3, activeCars: 3, emptyCars: 0, receivableByCurrency: { EUR: 30, CNY: 72 } },
+      subscriptions: [crossEurSub, cnyPaidSub, floorSub],
+    };
+    apiMocks.fetchCarpoolPlans.mockResolvedValue([{ id: detail.id, name: detail.name, stats: detail.stats }]);
+    apiMocks.fetchCarpoolPlanDetail.mockResolvedValue(detail);
+    apiMocks.fetchCarpoolSubscriptions.mockResolvedValue(detail.subscriptions);
+
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "进入" }));
+
+    expect(await screen.findByText(/总价 30\.00 USD\/月 · 你承担 19\.44 USD\/月/)).toBeInTheDocument();
+    expect(screen.getByText(/总价 30\.00 USD\/月 · 你承担 20\.00 USD\/月/)).toBeInTheDocument();
+    expect(screen.getByText(/总价 10\.00 USD\/月 · 你承担 0\.00 USD\/月/)).toBeInTheDocument();
+    // 30 EUR (= 228 CNY) + 72 CNY = ¥300.00
+    expect(screen.getByText("¥300.00")).toBeInTheDocument();
+  });
+
+  it("shows explicit uncomputable state on card yourShare and plan receivable when exchange rates are missing, while keeping same-currency and disabled cars accurate", async () => {
+    // 故意缺少 EUR 汇率：若直接调 convert(10, "EUR", "USD") 会按 1:1 错算成 20.00 USD 和 ¥10.00
+    exchangeRatesState.rates = { USD: 1, CNY: 7.2 };
+
+    const missingRateSub = makeSubscription({
+      id: "sub_missing_eur",
+      name: "Missing EUR Car",
+      currency: "USD",
+      price: 30,
+      splitMode: "custom",
+      yourShare: null,
+      members: [
+        {
+          id: "m_eur",
+          name: "Alice",
+          currency: "EUR",
+          customAmount: 10,
+          amount: 10,
+          joinDate: null,
+          expiryDate: "2026-10-01",
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: "2026-10-01",
+          reminderDays: 5,
+          wechat: null,
+          email: null,
+          amountCny: null,
+          monthlyAmountCny: null,
+          collectible: true,
+        },
+      ],
+    });
+
+    const disabledSub = makeSubscription({
+      id: "sub_disabled",
+      name: "Disabled EUR Car",
+      currency: "USD",
+      price: 25,
+      enabled: false,
+      splitMode: "custom",
+      yourShare: 25,
+      members: [
+        {
+          id: "m_disabled",
+          name: "Bob",
+          currency: "EUR",
+          customAmount: 10,
+          amount: 10,
+          joinDate: null,
+          expiryDate: "2026-10-01",
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: "2026-10-01",
+          reminderDays: 5,
+          wechat: null,
+          email: null,
+          amountCny: null,
+          monthlyAmountCny: null,
+          collectible: false,
+        },
+      ],
+    });
+
+    const sameCurrencySub = makeSubscription({
+      id: "sub_same_usd",
+      name: "Same USD Car",
+      currency: "USD",
+      price: 40,
+      enabled: true,
+      splitMode: "custom",
+      yourShare: 28,
+      members: [
+        {
+          id: "m_usd",
+          name: "Charlie",
+          currency: "USD",
+          customAmount: 12,
+          amount: 12,
+          joinDate: null,
+          expiryDate: "2026-10-01",
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: "2026-10-01",
+          reminderDays: 5,
+          wechat: null,
+          email: null,
+          amountCny: null,
+          monthlyAmountCny: null,
+          collectible: true,
+        },
+      ],
+    });
+
+    const detail: CarpoolPlanDetail = {
+      id: PLAN_ID,
+      name: "缺汇率计划",
+      stats: { totalCars: 3, activeCars: 2, emptyCars: 1, receivableByCurrency: { EUR: 10, USD: 12 } },
+      subscriptions: [missingRateSub, disabledSub, sameCurrencySub],
+    };
+    apiMocks.fetchCarpoolPlans.mockResolvedValue([{ id: detail.id, name: detail.name, stats: detail.stats }]);
+    apiMocks.fetchCarpoolPlanDetail.mockResolvedValue(detail);
+    apiMocks.fetchCarpoolSubscriptions.mockResolvedValue(detail.subscriptions);
+
+    renderPage();
+
+    // 计划列表页同样不能按 1:1 误导展示应收
+    expect(await screen.findByText("暂不可计算")).toBeInTheDocument();
+    expect(screen.getByText(/缺少 EUR 汇率，外币月应收暂不可计算/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "进入" }));
+
+    // 详情页：缺汇率卡片明确不可计算，绝不出现 20.00 USD/月 错账
+    expect(await screen.findByText("暂不可计算（缺 EUR 汇率）")).toBeInTheDocument();
+    expect(screen.queryByText(/你承担 20\.00 USD\/月/)).toBeNull();
+    // 禁用车与同币种车不依赖 EUR 汇率，仍正常显示准确数值
+    expect(screen.getByText(/总价 25\.00 USD\/月 · 你承担 25\.00 USD\/月/)).toBeInTheDocument();
+    expect(screen.getByText(/总价 40\.00 USD\/月 · 你承担 28\.00 USD\/月/)).toBeInTheDocument();
+    // 详情页统计条同样明确不可计算，不出现 1:1 误导金额
+    expect(screen.getByText("暂不可计算")).toBeInTheDocument();
+    expect(screen.getByText(/缺少 EUR 汇率，外币月应收暂不可计算/)).toBeInTheDocument();
   });
 });

@@ -246,6 +246,8 @@ describe("carpool store stats, precision preservation, and family-sharing guardr
 
     const customDetail = await getCarpoolPlanDetail(env, USER_ID, plan.id);
     expect(customDetail!.stats.receivableByCurrency).toEqual({ CNY: 118 });
+    // USD 订阅下含人民币实付（跨币种应收），Worker 无汇率源必须返回 null，不能错减 customAmount
+    expect(customDetail!.subscriptions[0]!.yourShare).toBeNull();
     expect(customDetail!.subscriptions[0]!.members[0]).toMatchObject({
       id: "m1",
       currency: "EUR",
@@ -482,5 +484,144 @@ describe("carpool store stats, precision preservation, and family-sharing guardr
     });
     const reEnabledViews = await listActiveSubscriptions(env, USER_ID);
     expect(reEnabledViews.find((item) => item.id === initial.id)?.collectionReminderEnabled).toBe(false);
+  });
+
+  it("returns null yourShare for cross-currency and CNY-paid foreign subscriptions while preserving exact same-currency and zero-CNY yourShare", async () => {
+    const { db, env } = createFixture();
+    // 1. 30 USD 订阅 - 10 EUR 车友（无实付人民币）：跨币种不能直接算成 20 USD，返回 null
+    const subCrossEur = await seedSubscription(env, "sub_cross_eur", {
+      price: "30",
+      currency: "USD",
+      cost_sharing_json: JSON.stringify({
+        enabled: true,
+        splitMode: "custom",
+        members: [{ id: "m_eur", name: "Alice", currency: "EUR", customAmount: "10" }],
+      }),
+    });
+
+    // 2. 30 USD 订阅 - 实付 72 CNY（即使成员币种为 USD/未设置，自定义模式仍以人民币实付口径为准 -> 跨币种 null）
+    const subUsdWithCny = await seedSubscription(env, "sub_usd_with_cny", {
+      price: "30",
+      currency: "USD",
+      cost_sharing_json: JSON.stringify({
+        enabled: true,
+        splitMode: "custom",
+        members: [{ id: "m_cny", name: "Bob", currency: "USD", customAmount: "10" }],
+      }),
+    });
+
+    // 3. 30 USD 订阅 - 实付 0 CNY（优先 monthlyAmountCny=0，不回落扣 customAmount=10 -> yourShare=30）
+    const subUsdZeroCny = await seedSubscription(env, "sub_usd_zero_cny", {
+      price: "30",
+      currency: "USD",
+      cost_sharing_json: JSON.stringify({
+        enabled: true,
+        splitMode: "custom",
+        members: [{ id: "m_zero", name: "Charlie", currency: "EUR", customAmount: "10" }],
+      }),
+    });
+
+    // 4. 100 CNY 订阅 - 两位成员均有实付人民币（72 与 0，覆盖历史 EUR customAmount）：同币种 CNY，直接算得 28 CNY
+    const subCnyPaid = await seedSubscription(env, "sub_cny_paid", {
+      price: "100",
+      currency: "CNY",
+      cost_sharing_json: JSON.stringify({
+        enabled: true,
+        splitMode: "custom",
+        members: [
+          { id: "m_cny_72", name: "Dave", currency: "EUR", customAmount: "10" },
+          { id: "m_cny_0", name: "Eve", currency: "EUR", customAmount: "10" },
+        ],
+      }),
+    });
+
+    // 5. 30 USD 订阅 - 同币种 USD 应收 + 暂停/过期的 EUR 车友（非 collectible 不触发跨币种）-> 30 - 12 - 8 = 10 USD
+    const subSameUsd = await seedSubscription(env, "sub_same_usd", {
+      price: "30",
+      currency: "USD",
+      cost_sharing_json: JSON.stringify({
+        enabled: true,
+        splitMode: "custom",
+        members: [
+          { id: "m_usd_1", name: "Frank", customAmount: "12" },
+          { id: "m_usd_2", name: "Grace", currency: "USD", customAmount: "8" },
+          { id: "m_eur_paused", name: "Heidi", currency: "EUR", customAmount: "10" },
+          { id: "m_eur_expired", name: "Ivan", currency: "EUR", customAmount: "10" },
+        ],
+      }),
+    });
+
+    // 6. 30 USD 订阅 - 同币种超额分摊（40 USD），下限为 0
+    const subOverCovered = await seedSubscription(env, "sub_same_over", {
+      price: "30",
+      currency: "USD",
+      cost_sharing_json: JSON.stringify({
+        enabled: true,
+        splitMode: "custom",
+        members: [{ id: "m_over", name: "Judy", currency: "USD", customAmount: "40" }],
+      }),
+    });
+
+    db.prepare(
+      `INSERT INTO carpool_member_meta
+        (user_id, subscription_id, member_id, expiry_date, status, billing_cycle, auto_calc_expiry, reminder_days, amount_cny, created_at, updated_at)
+       VALUES
+        (?, ?, 'm_eur', '2026-10-01', 'active', 'monthly', 0, 5, NULL, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z'),
+        (?, ?, 'm_cny', '2026-10-01', 'active', 'monthly', 0, 5, 72, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z'),
+        (?, ?, 'm_zero', '2026-10-01', 'active', 'monthly', 0, 5, 0, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z'),
+        (?, ?, 'm_cny_72', '2026-10-01', 'active', 'monthly', 0, 5, 72, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z'),
+        (?, ?, 'm_cny_0', '2026-10-01', 'active', 'monthly', 0, 5, 0, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z'),
+        (?, ?, 'm_usd_1', '2026-10-01', 'active', 'monthly', 0, 5, NULL, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z'),
+        (?, ?, 'm_usd_2', '2026-10-01', 'active', 'monthly', 0, 5, NULL, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z'),
+        (?, ?, 'm_eur_paused', '2026-10-01', 'paused', 'monthly', 0, 5, NULL, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z'),
+        (?, ?, 'm_eur_expired', '2026-08-01', 'active', 'monthly', 0, 5, NULL, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z'),
+        (?, ?, 'm_over', '2026-10-01', 'active', 'monthly', 0, 5, NULL, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z')`,
+    ).run(
+      USER_ID, subCrossEur.id,
+      USER_ID, subUsdWithCny.id,
+      USER_ID, subUsdZeroCny.id,
+      USER_ID, subCnyPaid.id,
+      USER_ID, subCnyPaid.id,
+      USER_ID, subSameUsd.id,
+      USER_ID, subSameUsd.id,
+      USER_ID, subSameUsd.id,
+      USER_ID, subSameUsd.id,
+      USER_ID, subOverCovered.id,
+    );
+
+    const plan = await createCarpoolPlan(env, USER_ID, "跨币种份额回归计划");
+    for (const sub of [subCrossEur, subUsdWithCny, subUsdZeroCny, subCnyPaid, subSameUsd, subOverCovered]) {
+      await addSubscriptionToPlan(env, USER_ID, plan.id, sub.id);
+    }
+
+    const detail = await getCarpoolPlanDetail(env, USER_ID, plan.id);
+    expect(detail).not.toBeNull();
+    expect(detail!.stats).toEqual({
+      totalCars: 6,
+      activeCars: 6,
+      emptyCars: 0,
+      receivableByCurrency: {
+        EUR: 10,
+        CNY: 144,
+        USD: 60,
+      },
+    });
+
+    const byId = new Map(detail!.subscriptions.map((item) => [item.id, item]));
+    expect(byId.get(subCrossEur.id)?.yourShare).toBeNull();
+    expect(byId.get(subUsdWithCny.id)?.yourShare).toBeNull();
+    expect(byId.get(subUsdZeroCny.id)?.yourShare).toBe(30);
+    expect(byId.get(subCnyPaid.id)?.yourShare).toBe(28);
+    expect(byId.get(subSameUsd.id)?.yourShare).toBe(10);
+    expect(byId.get(subOverCovered.id)?.yourShare).toBe(0);
+
+    // listActiveSubscriptions 与计划详情保持一致口径
+    const activeList = new Map((await listActiveSubscriptions(env, USER_ID)).map((item) => [item.id, item.yourShare]));
+    expect(activeList.get(subCrossEur.id)).toBeNull();
+    expect(activeList.get(subUsdWithCny.id)).toBeNull();
+    expect(activeList.get(subUsdZeroCny.id)).toBe(30);
+    expect(activeList.get(subCnyPaid.id)).toBe(28);
+    expect(activeList.get(subSameUsd.id)).toBe(10);
+    expect(activeList.get(subOverCovered.id)).toBe(0);
   });
 });

@@ -27,6 +27,12 @@ import { NotificationDialog } from "@/custom/carpool/notification-dialog";
 import { CopyButton } from "@/custom/carpool/copy-button";
 import { CarpoolEditor } from "@/custom/carpool/carpool-editor";
 import {
+  computeReceivableTotalCny,
+  computeSubscriptionYourShare,
+  round2,
+  type CarpoolCurrencyRates,
+} from "@/custom/carpool/carpool-amounts";
+import {
   applyRenewedMemberToDraft,
   buildMembersPayload,
   newDraftMember,
@@ -66,9 +72,6 @@ interface EditingSession {
   currency: string;
 }
 
-function round2(value: number): number {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
-}
 function formatMoney(amount: number, currency: string): string {
   return `${amount.toFixed(2)} ${currency}`;
 }
@@ -122,35 +125,59 @@ export default function CarpoolPage() {
 
 /**
  * 计划统计条。应收由后端按币种分桶返回，这里用**实时汇率**折成人民币合计——均摊的车没有人民币原值，
- * 后端换算不了（Worker 侧没有汇率源），只在前端才能算对。
+ * 后端换算不了（Worker 侧没有汇率源），只在前端才能算对。缺失汇率时明确显示不可计算，不按 1:1 误导。
  */
-function StatRow({ stats }: { stats: CarpoolPlanStats }) {
-  const { convert, error: ratesError } = useExchangeRates();
-  const receivable = Object.entries(stats.receivableByCurrency).reduce(
-    (total, [currency, amount]) => total + (currency === CNY ? amount : convert(amount, currency, CNY)),
-    0,
-  );
-  const items: Array<{ label: string; value: string; accent?: boolean }> = [
+function StatRowDisplay({
+  stats,
+  exchange,
+  ratesError,
+}: {
+  stats: CarpoolPlanStats;
+  exchange: CarpoolCurrencyRates;
+  ratesError: string | null;
+}) {
+  const receivable = computeReceivableTotalCny(stats.receivableByCurrency, exchange);
+  const items: Array<{ label: string; value: string; accent?: boolean; warning?: boolean }> = [
     { label: "总车数", value: String(stats.totalCars) },
     { label: "进行中的拼车", value: String(stats.activeCars), accent: true },
     { label: "空车", value: String(stats.emptyCars) },
-    { label: "月应收合计", value: formatCny(receivable) },
+    {
+      label: "月应收合计",
+      value: receivable.ok ? formatCny(receivable.amount) : "暂不可计算",
+      warning: !receivable.ok,
+    },
   ];
   return (
     <div className="space-y-2">
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         {items.map((item) => (
           <div key={item.label} className="rounded-lg border bg-card px-3 py-2">
-            <div className={`text-xl font-semibold ${item.accent ? "text-primary" : ""}`}>{item.value}</div>
+            <div
+              className={`text-xl font-semibold ${
+                item.warning ? "text-amber-600 dark:text-amber-400" : item.accent ? "text-primary" : ""
+              }`}
+            >
+              {item.value}
+            </div>
             <div className="text-xs text-muted-foreground">{item.label}</div>
           </div>
         ))}
       </div>
+      {!receivable.ok ? (
+        <p className="text-xs text-amber-600 dark:text-amber-400">
+          缺少 {receivable.missingCurrencies.join("/")} 汇率，外币月应收暂不可计算。
+        </p>
+      ) : null}
       {ratesError ? (
         <p className="text-xs text-amber-600 dark:text-amber-400">汇率获取失败，外币金额按内置快照折算，可能与实时汇率有差异。</p>
       ) : null}
     </div>
   );
+}
+
+function StatRow({ stats }: { stats: CarpoolPlanStats }) {
+  const { rates, convert, error: ratesError } = useExchangeRates();
+  return <StatRowDisplay stats={stats} exchange={{ rates, convert }} ratesError={ratesError} />;
 }
 
 // ---------------- 计划列表 ----------------
@@ -269,7 +296,8 @@ function PlanListView({ onOpenPlan }: { onOpenPlan: (planId: string) => void }) 
 
 function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void }) {
   const queryClient = useQueryClient();
-  const { convert } = useExchangeRates();
+  const { rates, convert, error: ratesError } = useExchangeRates();
+  const exchange: CarpoolCurrencyRates = { rates, convert };
   const planQuery = useQuery({ queryKey: planKey(planId), queryFn: () => fetchCarpoolPlanDetail(planId) });
   const activeSubsQuery = useQuery({ queryKey: ACTIVE_SUBS_KEY, queryFn: fetchCarpoolSubscriptions });
   const [subToAdd, setSubToAdd] = useState("");
@@ -472,7 +500,9 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
             <h1 className="text-2xl font-semibold tracking-tight">{plan.name}</h1>
           </div>
 
-          <div className="mb-6"><StatRow stats={plan.stats} /></div>
+          <div className="mb-6">
+            <StatRowDisplay stats={plan.stats} exchange={exchange} ratesError={ratesError} />
+          </div>
 
           <Card className="mb-6">
             <CardContent className="flex flex-wrap items-end gap-3 py-4">
@@ -503,7 +533,12 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
           ) : (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
               {plan.subscriptions.map((subscription) => (
-                <CarCard key={subscription.id} subscription={subscription} onManage={() => startEditing(subscription)} />
+                <CarCard
+                  key={subscription.id}
+                  subscription={subscription}
+                  exchange={exchange}
+                  onManage={() => startEditing(subscription)}
+                />
               ))}
             </div>
           )}
@@ -551,8 +586,17 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
 }
 
 /** 小轿车样式卡片：结构固定（车顶 + 车厢滚动 + 车底），整张卡片可点击进入管理。 */
-function CarCard({ subscription: sub, onManage }: { subscription: CarpoolSubscription; onManage: () => void }) {
+function CarCard({
+  subscription: sub,
+  exchange,
+  onManage,
+}: {
+  subscription: CarpoolSubscription;
+  exchange: CarpoolCurrencyRates;
+  onManage: () => void;
+}) {
   const occupied = sub.enabled && sub.members.length > 0;
+  const yourShare = computeSubscriptionYourShare(sub, exchange);
   return (
     <div
       role="button"
@@ -643,7 +687,14 @@ function CarCard({ subscription: sub, onManage }: { subscription: CarpoolSubscri
       </div>
 
       <div className="border-t px-4 py-2 text-xs text-muted-foreground">
-        总价 {formatMoney(sub.price, sub.currency)}/月 · 你承担 {formatMoney(sub.yourShare, sub.currency)}/月
+        总价 {formatMoney(sub.price, sub.currency)}/月 · 你承担{" "}
+        {yourShare.ok ? (
+          `${formatMoney(yourShare.amount, sub.currency)}/月`
+        ) : (
+          <span className="text-amber-600 dark:text-amber-400">
+            暂不可计算（缺 {yourShare.missingCurrencies.join("/")} 汇率）
+          </span>
+        )}
       </div>
     </div>
   );

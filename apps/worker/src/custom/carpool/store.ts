@@ -89,8 +89,11 @@ export interface CarpoolSubscriptionView {
   collectionReminderEnabled?: boolean | undefined;
   splitMode: CostSharingSplitMode;
   members: CarpoolMemberView[];
-  /** 你自己承担的月均份额（= 月均总价 − 各成员应收合计，下限 0）。 */
-  yourShare: number;
+  /**
+   * 你自己承担的月均份额（= 月均总价 − 各应收成员合计，下限 0）。
+   * 若存在非零跨币种应收（例如 USD 订阅下含 EUR 成员或人民币实付），Worker 无汇率源，返回 null 交由前端按实时汇率折算。
+   */
+  yourShare: number | null;
 }
 
 /** 计划级统计。 */
@@ -189,6 +192,32 @@ async function fetchCarMetaMap(env: Env, userId: string): Promise<Map<string, Ca
   return map;
 }
 
+interface MemberReceivable {
+  currency: string;
+  amount: number;
+}
+
+/**
+ * 解析单个成员本月的有效应收（币种 + 月均金额），供 buildSubscriptionView 与 computeStats 共用：
+ * - 仅 collectible 计入（关闭拼车 / 暂停 / 已过期均不计入）；
+ * - 均摊模式统一按订阅币种与月均分摊额计算，不套用历史自定义 amountCny 或成员独立币种；
+ * - 自定义模式有 monthlyAmountCny（含 0）优先按人民币实付计算，否则按 member.currency ?? subCurrency 与 member.amount 计算。
+ */
+function resolveMemberReceivable(
+  splitMode: CostSharingSplitMode,
+  subscriptionCurrency: string,
+  member: Pick<CarpoolMemberView, "collectible" | "amount" | "monthlyAmountCny" | "currency">,
+): MemberReceivable | null {
+  if (!member.collectible) return null;
+  if (splitMode === "equal") {
+    return { currency: subscriptionCurrency, amount: member.amount };
+  }
+  if (member.monthlyAmountCny != null) {
+    return { currency: "CNY", amount: member.monthlyAmountCny };
+  }
+  return { currency: member.currency || subscriptionCurrency, amount: member.amount };
+}
+
 function buildSubscriptionView(
   row: SubscriptionViewRow,
   overlayMap: Map<string, CarpoolMemberMeta>,
@@ -207,7 +236,8 @@ function buildSubscriptionView(
       oneTimeTermUnit: row.one_time_term_unit,
     }),
   );
-  let memberTotal = 0;
+  let sameCurrencyMemberTotal = 0;
+  let hasCrossCurrencyReceivable = false;
   const members: CarpoolMemberView[] = costSharing.members.map((member) => {
     const meta = overlayMap.get(overlayKey(row.id, member.id)) ?? defaultMeta();
     const rawAmount = calculateCostSharingMemberAmount(costSharing, member, monthlyPrice);
@@ -223,9 +253,25 @@ function buildSubscriptionView(
       meta.autoCalcExpiry && meta.joinDate ? addCycle(meta.joinDate, meta.billingCycle, meta.customDays) : meta.expiryDate;
     // 关闭拼车或暂停/已过期的车友这个月收不到钱：不计入应收，也不抵扣「你承担」（由你全额承担）。
     const collectible = costSharing.enabled && meta.status === "active" && (!effectiveExpiry || effectiveExpiry >= today);
-    if (collectible) memberTotal += amount;
     const customAmount = member.customAmount === undefined ? undefined : moneyToNumber(member.customAmount);
-    return { ...member, ...meta, customAmount, amount, monthlyAmountCny, effectiveExpiry, collectible };
+    const memberView: CarpoolMemberView = {
+      ...member,
+      ...meta,
+      customAmount,
+      amount,
+      monthlyAmountCny,
+      effectiveExpiry,
+      collectible,
+    };
+    const receivable = resolveMemberReceivable(costSharing.splitMode, row.currency, memberView);
+    if (receivable && receivable.amount !== 0) {
+      if (receivable.currency === row.currency) {
+        sameCurrencyMemberTotal += receivable.amount;
+      } else {
+        hasCrossCurrencyReceivable = true;
+      }
+    }
+    return memberView;
   });
   return {
     id: row.id,
@@ -242,7 +288,7 @@ function buildSubscriptionView(
     collectionReminderEnabled: Boolean(costSharing.collectionReminder?.enabled),
     splitMode: costSharing.splitMode,
     members,
-    yourShare: Math.max(roundMoney(monthlyPrice - memberTotal), 0),
+    yourShare: hasCrossCurrencyReceivable ? null : Math.max(roundMoney(monthlyPrice - sameCurrencyMemberTotal), 0),
   };
 }
 
@@ -259,15 +305,8 @@ function computeStats(subscriptions: CarpoolSubscriptionView[]): CarpoolPlanStat
     if (!sub.enabled) continue;
     if (sub.members.length > 0) activeCars += 1;
     for (const member of sub.members) {
-      if (!member.collectible) continue;
-      if (sub.splitMode === "equal") {
-        // 均摊金额是按订阅币种月均总价平分得出的，不套用历史自定义 amountCny 或成员独立币种。
-        add(sub.currency, member.amount);
-      } else if (member.monthlyAmountCny != null) {
-        add("CNY", member.monthlyAmountCny);
-      } else {
-        add(member.currency ?? sub.currency, member.amount);
-      }
+      const receivable = resolveMemberReceivable(sub.splitMode, sub.currency, member);
+      if (receivable) add(receivable.currency, receivable.amount);
     }
   }
   return {

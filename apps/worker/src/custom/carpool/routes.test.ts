@@ -409,7 +409,9 @@ describe("carpool routes auth, isolation, and optimistic locking", () => {
     const detailAfterUntouched = (await (await request("GET", `/api/custom/carpool/plans/${planId}`)).json()) as {
       data: {
         plan: {
+          stats: { receivableByCurrency: Record<string, number> };
           subscriptions: Array<{
+            yourShare: number | null;
             collectionReminderEnabled?: boolean;
             members: Array<{ id: string; currency?: string; customAmount?: number; amountCny: number | null; wechat: string | null }>;
           }>;
@@ -417,11 +419,19 @@ describe("carpool routes auth, isolation, and optimistic locking", () => {
       };
     };
     const subView = detailAfterUntouched.data.plan.subscriptions[0]!;
+    expect(detailAfterUntouched.data.plan.stats.receivableByCurrency).toEqual({ CNY: 72, EUR: 5.5 });
+    // USD 订阅含 CNY 实付与 EUR 成员应收，Worker 返回 null 交由前端折算，不能直接错减
+    expect(subView.yourShare).toBeNull();
     expect(subView.collectionReminderEnabled).toBe(true);
     expect(subView.members).toEqual([
       expect.objectContaining({ id: "m1", currency: "EUR", customAmount: 10.123456, amountCny: 72, wechat: "new_wx" }),
       expect.objectContaining({ id: "m2", currency: "EUR", customAmount: 5.5, amountCny: null, wechat: "bob_wx" }),
     ]);
+
+    const activeAfterUntouched = (await (await request("GET", "/api/custom/carpool/subscriptions")).json()) as {
+      data: { subscriptions: Array<{ id: string; yourShare: number | null }> };
+    };
+    expect(activeAfterUntouched.data.subscriptions.find((item) => item.id === sub.id)?.yourShare).toBeNull();
 
     // 显式清零（0）与显式清空 amountCny（null）
     const saveExplicit = await request("PUT", `/api/custom/carpool/subscriptions/${sub.id}/members`, {
@@ -440,7 +450,7 @@ describe("carpool routes auth, isolation, and optimistic locking", () => {
         plan: {
           stats: { receivableByCurrency: Record<string, number> };
           subscriptions: Array<{
-            yourShare: number;
+            yourShare: number | null;
             members: Array<{ id: string; customAmount?: number; amountCny: number | null; monthlyAmountCny: number | null; amount: number }>;
           }>;
         };
