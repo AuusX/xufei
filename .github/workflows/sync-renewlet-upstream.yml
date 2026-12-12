@@ -153,40 +153,70 @@ jobs:
             return output;
           }
 
+          function assertNonEmptyString(value, label) {
+            if (typeof value !== "string" || value.trim().length === 0) {
+              throw new Error(`wrangler.jsonc ${label} must be a non-empty string.`);
+            }
+            return value;
+          }
+
           function findBinding(config, key, binding) {
-            const match = Array.isArray(config[key])
-              ? config[key].find((item) => item && typeof item === "object" && item.binding === binding)
-              : undefined;
-            if (!match) throw new Error(`wrangler.jsonc must contain ${binding} in ${key}.`);
-            return match;
+            const matches = Array.isArray(config[key])
+              ? config[key].filter((item) => item && typeof item === "object" && item.binding === binding)
+              : [];
+            if (matches.length !== 1) {
+              throw new Error(`wrangler.jsonc must contain exactly one ${binding} in ${key} (found ${matches.length}).`);
+            }
+            return matches[0];
           }
 
-          function findQueueProducer(config, binding) {
+          function findQueueProducers(config, binding) {
             return Array.isArray(config.queues?.producers)
-              ? config.queues.producers.find((item) => item && typeof item === "object" && item.binding === binding)
-              : undefined;
+              ? config.queues.producers.filter((item) => item && typeof item === "object" && item.binding === binding)
+              : [];
           }
 
-          function findQueueConsumer(config, queueName) {
+          function findQueueConsumers(config, queueName) {
             return Array.isArray(config.queues?.consumers)
-              ? config.queues.consumers.find((item) => item && typeof item === "object" && item.queue === queueName)
-              : undefined;
+              ? config.queues.consumers.filter((item) => item && typeof item === "object" && item.queue === queueName)
+              : [];
           }
 
           const config = JSON.parse(stripJsoncComments(readFileSync("wrangler.jsonc", "utf8")));
-          if (typeof config.name !== "string" || config.name.trim().length === 0) {
-            throw new Error("wrangler.jsonc must contain a non-empty Worker name.");
-          }
-          if (typeof config.main !== "string" || config.main.trim().length === 0) {
-            throw new Error("wrangler.jsonc must contain a non-empty main entry.");
-          }
+          assertNonEmptyString(config.name, "Worker name");
+          assertNonEmptyString(config.main, "main entry");
           const d1 = findBinding(config, "d1_databases", "DB");
+          assertNonEmptyString(d1.database_name, "DB database_name");
           if (typeof d1.database_id !== "string" || d1.database_id.trim().length === 0 || d1.database_id === "00000000-0000-0000-0000-000000000000") {
             throw new Error("wrangler.jsonc DB database_id must not be empty or the upstream placeholder UUID.");
           }
           const r2 = findBinding(config, "r2_buckets", "ASSETS_BUCKET");
-          const queue = findQueueProducer(config, "MEDIA_ICON_INDEX_REFRESH_QUEUE");
-          const queueConsumer = queue?.queue ? findQueueConsumer(config, queue.queue) : undefined;
+          assertNonEmptyString(r2.bucket_name, "ASSETS_BUCKET bucket_name");
+          const queueProducers = findQueueProducers(config, "MEDIA_ICON_INDEX_REFRESH_QUEUE");
+          if (queueProducers.length > 1) {
+            throw new Error(`wrangler.jsonc must not contain duplicate MEDIA_ICON_INDEX_REFRESH_QUEUE producers (found ${queueProducers.length}).`);
+          }
+          const queue = queueProducers[0];
+          let queueName;
+          let hasQueueConsumer = false;
+          let dlqName;
+          if (queue) {
+            queueName = assertNonEmptyString(queue.queue, "MEDIA_ICON_INDEX_REFRESH_QUEUE producer queue");
+            const queueConsumers = findQueueConsumers(config, queueName);
+            if (queueConsumers.length > 1) {
+              throw new Error(`wrangler.jsonc must not contain duplicate consumers for queue "${queueName}" (found ${queueConsumers.length}).`);
+            }
+            const queueConsumer = queueConsumers[0];
+            if (queueConsumer) {
+              hasQueueConsumer = true;
+              if (queueConsumer.dead_letter_queue !== undefined) {
+                dlqName = assertNonEmptyString(
+                  queueConsumer.dead_letter_queue,
+                  "MEDIA_ICON_INDEX_REFRESH_QUEUE consumer dead_letter_queue",
+                );
+              }
+            }
+          }
           writeFileSync(
             process.env.PRESERVE_PATH,
             JSON.stringify({
@@ -195,8 +225,9 @@ jobs:
               database_name: d1.database_name,
               database_id: d1.database_id,
               bucket_name: r2.bucket_name,
-              media_icon_index_refresh_queue_name: queue?.queue,
-              media_icon_index_refresh_dead_letter_queue_name: queueConsumer?.dead_letter_queue,
+              media_icon_index_refresh_queue_name: queueName,
+              media_icon_index_refresh_has_consumer: hasQueueConsumer,
+              media_icon_index_refresh_dead_letter_queue_name: dlqName,
               vars: config.vars && typeof config.vars === "object" && !Array.isArray(config.vars) ? config.vars : {},
             }),
           );
@@ -366,25 +397,28 @@ jobs:
 
           function findBindingNode(root, key, binding) {
             const arr = getProp(root, key)?.value;
-            const match = arr && arr.type === "array"
-              ? arr.elements.find((item) => item.type === "object" && getPropValue(item, "binding") === binding)
-              : undefined;
-            if (!match) throw new Error(`wrangler.jsonc must contain ${binding} in ${key}.`);
-            return match;
+            const matches = arr && arr.type === "array"
+              ? arr.elements.filter((item) => item.type === "object" && getPropValue(item, "binding") === binding)
+              : [];
+            if (matches.length !== 1) {
+              throw new Error(`wrangler.jsonc must contain exactly one ${binding} in ${key} (found ${matches.length}).`);
+            }
+            return matches[0];
           }
 
-          function findQueueProducerNode(root, binding) {
+          function findQueueProducerNodes(root, binding) {
             const producers = getProp(getProp(root, "queues")?.value, "producers")?.value;
             return producers && producers.type === "array"
-              ? producers.elements.find((item) => item.type === "object" && getPropValue(item, "binding") === binding)
-              : undefined;
+              ? producers.elements.filter((item) => item.type === "object" && getPropValue(item, "binding") === binding)
+              : [];
           }
 
-          function findQueueConsumerNode(root, queueName) {
+          function findQueueConsumerNodes(root, queueName) {
+            if (typeof queueName !== "string" || queueName.trim().length === 0) return [];
             const consumers = getProp(getProp(root, "queues")?.value, "consumers")?.value;
             return consumers && consumers.type === "array"
-              ? consumers.elements.find((item) => item.type === "object" && getPropValue(item, "queue") === queueName)
-              : undefined;
+              ? consumers.elements.filter((item) => item.type === "object" && getPropValue(item, "queue") === queueName)
+              : [];
           }
 
           // 字段级无损补丁：只替换值发生变化的 span 或追加缺失字段，保留全部 JSONC 注释与数组行内排版。
@@ -414,7 +448,6 @@ jobs:
 
           const d1Node = findBindingNode(root, "d1_databases", "DB");
           const r2Node = findBindingNode(root, "r2_buckets", "ASSETS_BUCKET");
-          const queueNode = findQueueProducerNode(root, "MEDIA_ICON_INDEX_REFRESH_QUEUE");
 
           queuePropertyEdit(root, "name", preserved.name);
           queuePropertyEdit(root, "main", preserved.main);
@@ -422,21 +455,72 @@ jobs:
           queuePropertyEdit(d1Node, "database_id", preserved.database_id);
           queuePropertyEdit(r2Node, "bucket_name", preserved.bucket_name);
 
-          if (queueNode && preserved.media_icon_index_refresh_queue_name) {
+          if (preserved.media_icon_index_refresh_queue_name) {
+            const producerNodes = findQueueProducerNodes(root, "MEDIA_ICON_INDEX_REFRESH_QUEUE");
+            if (producerNodes.length !== 1) {
+              throw new Error(
+                `Upstream wrangler.jsonc must contain exactly one MEDIA_ICON_INDEX_REFRESH_QUEUE producer to preserve local queue "${preserved.media_icon_index_refresh_queue_name}" (found ${producerNodes.length}).`,
+              );
+            }
+            const queueNode = producerNodes[0];
             const templateQueueName = getPropValue(queueNode, "queue");
+            if (typeof templateQueueName !== "string" || templateQueueName.trim().length === 0) {
+              throw new Error(
+                "Upstream wrangler.jsonc MEDIA_ICON_INDEX_REFRESH_QUEUE producer must define a non-empty template queue name.",
+              );
+            }
+            if (templateQueueName !== preserved.media_icon_index_refresh_queue_name) {
+              const producersArr = getProp(getProp(root, "queues")?.value, "producers")?.value;
+              const collidingProducers = producersArr && producersArr.type === "array"
+                ? producersArr.elements.filter(
+                    (item) =>
+                      item.type === "object" &&
+                      item !== queueNode &&
+                      getPropValue(item, "queue") === preserved.media_icon_index_refresh_queue_name,
+                  )
+                : [];
+              if (collidingProducers.length > 0) {
+                throw new Error(
+                  `Upstream wrangler.jsonc already contains another producer using queue "${preserved.media_icon_index_refresh_queue_name}" unrelated to MEDIA_ICON_INDEX_REFRESH_QUEUE.`,
+                );
+              }
+              const collidingConsumers = findQueueConsumerNodes(root, preserved.media_icon_index_refresh_queue_name);
+              if (collidingConsumers.length > 0) {
+                throw new Error(
+                  `Upstream wrangler.jsonc already contains another consumer using queue "${preserved.media_icon_index_refresh_queue_name}" unrelated to MEDIA_ICON_INDEX_REFRESH_QUEUE.`,
+                );
+              }
+            }
             queuePropertyEdit(queueNode, "queue", preserved.media_icon_index_refresh_queue_name);
-            const consumerNode =
-              findQueueConsumerNode(root, templateQueueName) ??
-              findQueueConsumerNode(root, preserved.media_icon_index_refresh_queue_name);
-            if (consumerNode) {
+
+            const expectsConsumer = Boolean(
+              preserved.media_icon_index_refresh_has_consumer ||
+              preserved.media_icon_index_refresh_dead_letter_queue_name,
+            );
+            const matchingConsumers = findQueueConsumerNodes(root, templateQueueName);
+            if (expectsConsumer) {
+              if (matchingConsumers.length !== 1) {
+                throw new Error(
+                  `Upstream wrangler.jsonc must contain exactly one consumer matching MEDIA_ICON_INDEX_REFRESH_QUEUE template queue "${templateQueueName}" to preserve local queue "${preserved.media_icon_index_refresh_queue_name}" (found ${matchingConsumers.length}).`,
+                );
+              }
+              const consumerNode = matchingConsumers[0];
               queuePropertyEdit(consumerNode, "queue", preserved.media_icon_index_refresh_queue_name);
               if (preserved.media_icon_index_refresh_dead_letter_queue_name) {
+                const templateDlqName = getPropValue(consumerNode, "dead_letter_queue");
+                if (typeof templateDlqName !== "string" || templateDlqName.trim().length === 0) {
+                  throw new Error(
+                    `Upstream wrangler.jsonc consumer for MEDIA_ICON_INDEX_REFRESH_QUEUE ("${templateQueueName}") must define a non-empty dead_letter_queue to preserve local DLQ "${preserved.media_icon_index_refresh_dead_letter_queue_name}".`,
+                  );
+                }
                 queuePropertyEdit(
                   consumerNode,
                   "dead_letter_queue",
                   preserved.media_icon_index_refresh_dead_letter_queue_name,
                 );
               }
+            } else if (matchingConsumers.length === 1) {
+              queuePropertyEdit(matchingConsumers[0], "queue", preserved.media_icon_index_refresh_queue_name);
             }
           }
 
@@ -490,40 +574,71 @@ jobs:
 
           // 回读校验，确保写回后的 wrangler.jsonc 语法有效且关键部署字段全部一致。
           const verifiedConfig = astToValue(parseJsoncAst(updatedSource));
-          const verifiedD1 = Array.isArray(verifiedConfig.d1_databases)
-            ? verifiedConfig.d1_databases.find((item) => item && item.binding === "DB")
-            : undefined;
-          const verifiedR2 = Array.isArray(verifiedConfig.r2_buckets)
-            ? verifiedConfig.r2_buckets.find((item) => item && item.binding === "ASSETS_BUCKET")
-            : undefined;
-          if (verifiedConfig.name !== preserved.name) {
+          const verifiedD1s = Array.isArray(verifiedConfig.d1_databases)
+            ? verifiedConfig.d1_databases.filter((item) => item && item.binding === "DB")
+            : [];
+          const verifiedD1 = verifiedD1s.length === 1 ? verifiedD1s[0] : undefined;
+          const verifiedR2s = Array.isArray(verifiedConfig.r2_buckets)
+            ? verifiedConfig.r2_buckets.filter((item) => item && item.binding === "ASSETS_BUCKET")
+            : [];
+          const verifiedR2 = verifiedR2s.length === 1 ? verifiedR2s[0] : undefined;
+          if (typeof verifiedConfig.name !== "string" || verifiedConfig.name.trim().length === 0 || verifiedConfig.name !== preserved.name) {
             throw new Error(`wrangler.jsonc name mismatch after sync: expected ${preserved.name}, got ${verifiedConfig.name}`);
           }
-          if (typeof verifiedConfig.main !== "string" || verifiedConfig.main !== preserved.main) {
+          if (typeof verifiedConfig.main !== "string" || verifiedConfig.main.trim().length === 0 || verifiedConfig.main !== preserved.main) {
             throw new Error(`wrangler.jsonc main entry mismatch after sync: expected ${preserved.main}, got ${verifiedConfig.main}`);
           }
-          if (!verifiedD1 || verifiedD1.database_name !== preserved.database_name || verifiedD1.database_id !== preserved.database_id || verifiedD1.database_id === "00000000-0000-0000-0000-000000000000") {
+          if (
+            !verifiedD1 ||
+            typeof verifiedD1.database_name !== "string" ||
+            verifiedD1.database_name.trim().length === 0 ||
+            verifiedD1.database_name !== preserved.database_name ||
+            typeof verifiedD1.database_id !== "string" ||
+            verifiedD1.database_id.trim().length === 0 ||
+            verifiedD1.database_id !== preserved.database_id ||
+            verifiedD1.database_id === "00000000-0000-0000-0000-000000000000"
+          ) {
             throw new Error("wrangler.jsonc DB binding was not preserved properly.");
           }
-          if (!verifiedR2 || verifiedR2.bucket_name !== preserved.bucket_name) {
+          if (
+            !verifiedR2 ||
+            typeof verifiedR2.bucket_name !== "string" ||
+            verifiedR2.bucket_name.trim().length === 0 ||
+            verifiedR2.bucket_name !== preserved.bucket_name
+          ) {
             throw new Error("wrangler.jsonc ASSETS_BUCKET was not preserved properly.");
           }
           if (preserved.media_icon_index_refresh_queue_name) {
-            const verifiedProducer = Array.isArray(verifiedConfig.queues?.producers)
-              ? verifiedConfig.queues.producers.find((item) => item && item.binding === "MEDIA_ICON_INDEX_REFRESH_QUEUE")
-              : undefined;
-            const verifiedConsumer = Array.isArray(verifiedConfig.queues?.consumers)
-              ? verifiedConfig.queues.consumers.find((item) => item && item.queue === preserved.media_icon_index_refresh_queue_name)
-              : undefined;
-            if (verifiedProducer && verifiedProducer.queue !== preserved.media_icon_index_refresh_queue_name) {
-              throw new Error("wrangler.jsonc MEDIA_ICON_INDEX_REFRESH_QUEUE producer was not preserved properly.");
+            const verifiedProducers = Array.isArray(verifiedConfig.queues?.producers)
+              ? verifiedConfig.queues.producers.filter((item) => item && item.binding === "MEDIA_ICON_INDEX_REFRESH_QUEUE")
+              : [];
+            if (verifiedProducers.length !== 1 || verifiedProducers[0].queue !== preserved.media_icon_index_refresh_queue_name) {
+              throw new Error(
+                `wrangler.jsonc MEDIA_ICON_INDEX_REFRESH_QUEUE producer was not preserved properly (expected "${preserved.media_icon_index_refresh_queue_name}").`,
+              );
             }
-            if (
-              verifiedConsumer &&
-              preserved.media_icon_index_refresh_dead_letter_queue_name &&
-              verifiedConsumer.dead_letter_queue !== preserved.media_icon_index_refresh_dead_letter_queue_name
-            ) {
-              throw new Error("wrangler.jsonc MEDIA_ICON_INDEX_REFRESH_QUEUE dead_letter_queue was not preserved properly.");
+            const expectsConsumer = Boolean(
+              preserved.media_icon_index_refresh_has_consumer ||
+              preserved.media_icon_index_refresh_dead_letter_queue_name,
+            );
+            if (expectsConsumer) {
+              const verifiedConsumers = Array.isArray(verifiedConfig.queues?.consumers)
+                ? verifiedConfig.queues.consumers.filter((item) => item && item.queue === preserved.media_icon_index_refresh_queue_name)
+                : [];
+              if (verifiedConsumers.length !== 1) {
+                throw new Error(
+                  `wrangler.jsonc MEDIA_ICON_INDEX_REFRESH_QUEUE consumer was not preserved properly (expected 1 consumer for "${preserved.media_icon_index_refresh_queue_name}", found ${verifiedConsumers.length}).`,
+                );
+              }
+              const verifiedConsumer = verifiedConsumers[0];
+              if (
+                preserved.media_icon_index_refresh_dead_letter_queue_name &&
+                verifiedConsumer.dead_letter_queue !== preserved.media_icon_index_refresh_dead_letter_queue_name
+              ) {
+                throw new Error(
+                  `wrangler.jsonc MEDIA_ICON_INDEX_REFRESH_QUEUE dead_letter_queue was not preserved properly (expected "${preserved.media_icon_index_refresh_dead_letter_queue_name}", got "${verifiedConsumer.dead_letter_queue}").`,
+                );
+              }
             }
           }
           for (const [varKey, varValue] of Object.entries(preservedVars)) {

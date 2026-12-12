@@ -131,6 +131,51 @@ function appendWranglerVar(source, anchorEntry, key, value) {
   return updated;
 }
 
+function replaceTopLevelObjectProp(source, key, nextValue) {
+  const keyMatch = new RegExp(`^([ \\t]*)${escapeRegExp(JSON.stringify(key))}\\s*:\\s*\\{`, "m").exec(source);
+  assert.ok(keyMatch, `expected wrangler.jsonc to contain object property "${key}"`);
+  const indent = keyMatch[1];
+  const openBrace = keyMatch.index + keyMatch[0].length - 1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let end = -1;
+  for (let i = openBrace; i < source.length; i += 1) {
+    const ch = source[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "\"") inString = false;
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "/") {
+      while (i < source.length && source[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "*") {
+      i += 2;
+      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+  }
+  assert.notEqual(end, -1, `unterminated "${key}" object in wrangler.jsonc`);
+  const formatted = JSON.stringify(nextValue, null, 2).replace(/\n/g, `\n${indent}`);
+  return `${source.slice(0, openBrace)}${formatted}${source.slice(end)}`;
+}
+
 function parseKeepList(content) {
   return content
     .split(/\r?\n/)
@@ -491,6 +536,226 @@ test("offline replay on HEAD proves idempotency, resource backfill, comment pres
     assert.notEqual(conflictRun.status, 0, "expected patch conflict to fail");
     assert.match(`${conflictRun.stdout}\n${conflictRun.stderr}`, /Local patch failed/);
     assert.equal(originHead(), afterNextHead);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("offline replay enforces MEDIA_ICON_INDEX_REFRESH_QUEUE protection without touching other queues", () => {
+  const script = extractWorkflowBashScript();
+  const tempDir = mkdtempSync(join(tmpdir(), "xufei-sync-queue-guard-"));
+  try {
+    const {
+      originBare,
+      upstreamDir,
+      workDir,
+      emptyGitConfigPath,
+      gitEnv,
+      expectedWrangler,
+    } = setupOfflineReplayFixture(tempDir);
+
+    assert.ok(expectedWrangler.queueName, "fixture wrangler.jsonc must define MEDIA_ICON_INDEX_REFRESH_QUEUE queue");
+    assert.ok(expectedWrangler.dlqName, "fixture wrangler.jsonc must define MEDIA_ICON_INDEX_REFRESH_QUEUE dead_letter_queue");
+
+    const baseUpstreamWrangler = readFileSync(join(upstreamDir, "wrangler.jsonc"), "utf8");
+    const originHead = () =>
+      run(originBare, "git", ["rev-parse", `refs/heads/${REVIEW_BRANCH}`], { env: gitEnv }).stdout.trim();
+    const localHead = () => run(workDir, "git", ["rev-parse", "HEAD"], { env: gitEnv }).stdout.trim();
+    const resetWorkDir = () => {
+      run(workDir, "git", ["reset", "--hard", `origin/${REVIEW_BRANCH}`], { env: gitEnv });
+      run(workDir, "git", ["clean", "-fd"], { env: gitEnv });
+    };
+    const commitUpstreamQueues = (tagName, queuesConfig) => {
+      writeFileSync(
+        join(upstreamDir, "wrangler.jsonc"),
+        replaceTopLevelObjectProp(baseUpstreamWrangler, "queues", queuesConfig),
+      );
+      run(upstreamDir, "git", ["add", "wrangler.jsonc"], { env: gitEnv });
+      run(upstreamDir, "git", ["commit", "-m", `chore: upstream ${tagName}`], { env: gitEnv });
+      run(upstreamDir, "git", ["tag", tagName], { env: gitEnv });
+      return run(upstreamDir, "git", ["rev-parse", `${tagName}^{commit}`], { env: gitEnv }).stdout.trim();
+    };
+    const runSync = (tagName, sha) =>
+      runWorkflowScript(script, workDir, tempDir, emptyGitConfigPath, {
+        UPSTREAM_REPO_URL: upstreamDir,
+        GITHUB_REF: `refs/heads/${REVIEW_BRANCH}`,
+        GITHUB_REF_TYPE: "branch",
+        GITHUB_REF_NAME: REVIEW_BRANCH,
+        UPSTREAM_REF: tagName,
+        EXPECTED_SHA: sha,
+      });
+
+    const failureCases = [
+      {
+        tag: "fixture-queue-producer-deleted",
+        pattern: /MEDIA_ICON_INDEX_REFRESH_QUEUE producer/,
+        queues: {
+          producers: [{ binding: "OTHER_QUEUE", queue: "other-queue" }],
+          consumers: [{ queue: "other-queue", dead_letter_queue: "other-queue-dlq", max_concurrency: 1 }],
+        },
+      },
+      {
+        tag: "fixture-queue-producer-renamed",
+        pattern: /MEDIA_ICON_INDEX_REFRESH_QUEUE producer/,
+        queues: {
+          producers: [{ binding: "MEDIA_ICON_INDEX_REFRESH_QUEUE_V2", queue: "renewlet-upstream-queue" }],
+          consumers: [{ queue: "renewlet-upstream-queue", dead_letter_queue: "renewlet-upstream-dlq", max_concurrency: 1 }],
+        },
+      },
+      {
+        tag: "fixture-queue-consumer-deleted",
+        pattern: /consumer matching MEDIA_ICON_INDEX_REFRESH_QUEUE/,
+        queues: {
+          producers: [
+            { binding: "MEDIA_ICON_INDEX_REFRESH_QUEUE", queue: "renewlet-upstream-queue" },
+            { binding: "OTHER_QUEUE", queue: "other-queue" },
+          ],
+          consumers: [{ queue: "other-queue", dead_letter_queue: "other-queue-dlq", max_concurrency: 1 }],
+        },
+      },
+      {
+        tag: "fixture-queue-consumer-renamed",
+        pattern: /consumer matching MEDIA_ICON_INDEX_REFRESH_QUEUE/,
+        queues: {
+          producers: [{ binding: "MEDIA_ICON_INDEX_REFRESH_QUEUE", queue: "renewlet-upstream-queue" }],
+          consumers: [{ queue: "renewlet-upstream-queue-v2", dead_letter_queue: "renewlet-upstream-dlq", max_concurrency: 1 }],
+        },
+      },
+      {
+        tag: "fixture-queue-consumer-renamed-with-unrelated-name-collision",
+        pattern: /unrelated to MEDIA_ICON_INDEX_REFRESH_QUEUE/,
+        queues: {
+          producers: [
+            { binding: "MEDIA_ICON_INDEX_REFRESH_QUEUE", queue: "renewlet-upstream-queue" },
+            { binding: "OTHER_QUEUE", queue: "other-queue" },
+          ],
+          consumers: [
+            { queue: "renewlet-upstream-queue-v2", dead_letter_queue: "renewlet-upstream-dlq", max_concurrency: 1 },
+            { queue: expectedWrangler.queueName, dead_letter_queue: "unrelated-dlq", max_concurrency: 1 },
+          ],
+        },
+      },
+      {
+        tag: "fixture-queue-dlq-removed",
+        pattern: /dead_letter_queue/,
+        queues: {
+          producers: [{ binding: "MEDIA_ICON_INDEX_REFRESH_QUEUE", queue: "renewlet-upstream-queue" }],
+          consumers: [{ queue: "renewlet-upstream-queue", max_batch_size: 1, max_concurrency: 1 }],
+        },
+      },
+    ];
+
+    const initialLocalHead = localHead();
+    const initialOriginHead = originHead();
+    for (const failureCase of failureCases) {
+      const sha = commitUpstreamQueues(failureCase.tag, failureCase.queues);
+      const res = runSync(failureCase.tag, sha);
+      assert.notEqual(res.status, 0, `expected ${failureCase.tag} to fail before commit/push`);
+      assert.match(`${res.stdout}\n${res.stderr}`, failureCase.pattern);
+      assert.equal(localHead(), initialLocalHead, `${failureCase.tag} must not create a commit`);
+      assert.equal(originHead(), initialOriginHead, `${failureCase.tag} must not push to origin`);
+      resetWorkDir();
+    }
+
+    // 正常多队列上游模板重命名：仅回填 MEDIA_ICON_INDEX_REFRESH_QUEUE 及其 consumer/DLQ，不误改其他队列，且重跑幂等。
+    const multiQueueSha = commitUpstreamQueues("fixture-multi-queue-ok", {
+      producers: [
+        { binding: "OTHER_AUX_QUEUE", queue: "other-aux-queue" },
+        { binding: "MEDIA_ICON_INDEX_REFRESH_QUEUE", queue: "renewlet-upstream-queue-v2" },
+      ],
+      consumers: [
+        { queue: "other-aux-queue", dead_letter_queue: "other-aux-dlq", max_batch_size: 2, max_concurrency: 1 },
+        {
+          queue: "renewlet-upstream-queue-v2",
+          dead_letter_queue: "renewlet-upstream-dlq-v2",
+          max_batch_size: 1,
+          max_retries: 5,
+          max_concurrency: 1,
+        },
+      ],
+    });
+    const okRun = runSync("fixture-multi-queue-ok", multiQueueSha);
+    assert.equal(okRun.status, 0, `multi-queue sync failed:\n${okRun.stdout}\n${okRun.stderr}`);
+    const afterMultiOriginHead = originHead();
+    assert.notEqual(afterMultiOriginHead, initialOriginHead);
+    assert.equal(localHead(), afterMultiOriginHead);
+
+    const syncedText = readFileSync(join(workDir, "wrangler.jsonc"), "utf8");
+    const syncedConfig = parseJsonc(syncedText);
+    const mediaProducer = syncedConfig.queues.producers.find((item) => item.binding === "MEDIA_ICON_INDEX_REFRESH_QUEUE");
+    const otherProducer = syncedConfig.queues.producers.find((item) => item.binding === "OTHER_AUX_QUEUE");
+    const mediaConsumer = syncedConfig.queues.consumers.find((item) => item.queue === expectedWrangler.queueName);
+    const otherConsumer = syncedConfig.queues.consumers.find((item) => item.queue === "other-aux-queue");
+    assert.equal(mediaProducer?.queue, expectedWrangler.queueName);
+    assert.equal(mediaConsumer?.dead_letter_queue, expectedWrangler.dlqName);
+    assert.equal(otherProducer?.queue, "other-aux-queue");
+    assert.equal(otherConsumer?.dead_letter_queue, "other-aux-dlq");
+
+    const repeatMultiRun = runSync("fixture-multi-queue-ok", multiQueueSha);
+    assert.equal(repeatMultiRun.status, 0, `repeat multi-queue sync failed:\n${repeatMultiRun.stdout}\n${repeatMultiRun.stderr}`);
+    assert.match(repeatMultiRun.stdout, /already applied\. No commit was created\./);
+    assert.equal(readFileSync(join(workDir, "wrangler.jsonc"), "utf8"), syncedText);
+    assert.equal(originHead(), afterMultiOriginHead);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("offline replay rejects empty local DB.database_name and ASSETS_BUCKET.bucket_name", () => {
+  const script = extractWorkflowBashScript();
+  const tempDir = mkdtempSync(join(tmpdir(), "xufei-sync-local-binding-guard-"));
+  try {
+    const {
+      originBare,
+      upstreamDir,
+      workDir,
+      emptyGitConfigPath,
+      gitEnv,
+      baseSha,
+      initialWrangler,
+      expectedWrangler,
+    } = setupOfflineReplayFixture(tempDir);
+
+    const originHead = () =>
+      run(originBare, "git", ["rev-parse", `refs/heads/${REVIEW_BRANCH}`], { env: gitEnv }).stdout.trim();
+    const localHead = () => run(workDir, "git", ["rev-parse", "HEAD"], { env: gitEnv }).stdout.trim();
+    const runSync = () =>
+      runWorkflowScript(script, workDir, tempDir, emptyGitConfigPath, {
+        UPSTREAM_REPO_URL: upstreamDir,
+        GITHUB_REF: `refs/heads/${REVIEW_BRANCH}`,
+        GITHUB_REF_TYPE: "branch",
+        GITHUB_REF_NAME: REVIEW_BRANCH,
+        UPSTREAM_REF: "fixture-base",
+        EXPECTED_SHA: baseSha,
+      });
+
+    const invalidCases = [
+      {
+        label: "empty DB.database_name",
+        wrangler: replaceJsonPropertyString(initialWrangler, "database_name", expectedWrangler.databaseName, "   "),
+        pattern: /DB database_name must be a non-empty string/,
+      },
+      {
+        label: "empty ASSETS_BUCKET.bucket_name",
+        wrangler: replaceJsonPropertyString(initialWrangler, "bucket_name", expectedWrangler.bucketName, ""),
+        pattern: /ASSETS_BUCKET bucket_name must be a non-empty string/,
+      },
+    ];
+
+    for (const invalidCase of invalidCases) {
+      writeFileSync(join(workDir, "wrangler.jsonc"), invalidCase.wrangler);
+      run(workDir, "git", ["add", "wrangler.jsonc"], { env: gitEnv });
+      run(workDir, "git", ["commit", "-m", `test: ${invalidCase.label}`], { env: gitEnv });
+      run(workDir, "git", ["push", "origin", REVIEW_BRANCH], { env: gitEnv });
+      const beforeLocalHead = localHead();
+      const beforeOriginHead = originHead();
+
+      const res = runSync();
+      assert.notEqual(res.status, 0, `expected ${invalidCase.label} to fail`);
+      assert.match(`${res.stdout}\n${res.stderr}`, invalidCase.pattern);
+      assert.equal(localHead(), beforeLocalHead, `${invalidCase.label} must not create a commit`);
+      assert.equal(originHead(), beforeOriginHead, `${invalidCase.label} must not push to origin`);
+    }
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
