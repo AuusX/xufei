@@ -10,6 +10,7 @@ import {
   type AppSettings,
 } from "@/types/subscription";
 import { SETTINGS_QUERY_KEY } from "./settings-query-key";
+import { notificationQueryKeys } from "./notification-query-cache";
 import { normalizeSettings, useSettings, useUpdateSettings } from "./use-settings";
 import { EMPTY_SETTINGS_SECRET_STATUS, type SettingsReadModel } from "@/services/settings-service";
 
@@ -85,6 +86,7 @@ describe("useSettings query contract", () => {
     const queryClient = createQueryClient();
     queryClient.setQueryData(SETTINGS_QUERY_KEY, settingsEnvelope({ defaultCurrency: "CNY" }));
     mocks.settingsUpdate.mockResolvedValue(settingsEnvelope({ defaultCurrency: "USD" }));
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
 
     const { result } = renderHook(() => useUpdateSettings(), { wrapper: createWrapper(queryClient) });
 
@@ -98,6 +100,36 @@ describe("useSettings query contract", () => {
       {},
     );
     expect(queryClient.getQueryData<SettingsReadModel>(SETTINGS_QUERY_KEY)?.settings.defaultCurrency).toBe("USD");
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: notificationQueryKeys.overview });
+  });
+
+  it("resets subscription collections when the account timezone changes", async () => {
+    const queryClient = createQueryClient();
+    queryClient.setQueryData(SETTINGS_QUERY_KEY, settingsEnvelope({ timezone: "UTC" }));
+    mocks.settingsUpdate.mockResolvedValue(settingsEnvelope({ timezone: "Asia/Shanghai" }));
+    const resetQueries = vi.spyOn(queryClient, "resetQueries");
+    const { result } = renderHook(() => useUpdateSettings(), { wrapper: createWrapper(queryClient) });
+
+    await act(async () => {
+      await result.current.mutateAsync({ timezone: "Asia/Shanghai" });
+    });
+
+    expect(resetQueries).toHaveBeenNthCalledWith(1, { queryKey: ["subscriptions", "collections", "page"] });
+    expect(resetQueries).toHaveBeenNthCalledWith(2, { queryKey: ["subscriptions", "collections", "index"] });
+  });
+
+  it("compares a form draft with its initial settings after a cache refresh", async () => {
+    const queryClient = createQueryClient();
+    const baseline = settingsEnvelope({ monthlyBudget: "2801" }).settings;
+    const draft = { ...baseline, emailSubject: "Billing" };
+    queryClient.setQueryData(SETTINGS_QUERY_KEY, settingsEnvelope({ monthlyBudget: "2811" }));
+    mocks.settingsUpdate.mockResolvedValue(settingsEnvelope({ monthlyBudget: "2811", emailSubject: "Billing" }));
+    const { result } = renderHook(() => useUpdateSettings(), { wrapper: createWrapper(queryClient) });
+
+    await act(() => result.current.mutateAsync({ baseline, patch: draft, secretUpdates: {} }));
+
+    expect(mocks.settingsUpdate).toHaveBeenCalledWith(baseline, draft, {});
+    expect(queryClient.getQueryData<SettingsReadModel>(SETTINGS_QUERY_KEY)?.settings.monthlyBudget).toBe("2811");
   });
 
   it("refetches settings after explicit invalidation", async () => {

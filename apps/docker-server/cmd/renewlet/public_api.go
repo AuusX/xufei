@@ -78,6 +78,8 @@ type publicAPISubscriptionResponse struct {
 	ID                           string                 `json:"id"`
 	Name                         string                 `json:"name"`
 	Logo                         *string                `json:"logo,omitempty"`
+	Balance                      *string                `json:"balance,omitempty"`
+	BalanceCurrency              *string                `json:"balanceCurrency,omitempty"`
 	Price                        string                 `json:"price"`
 	Currency                     string                 `json:"currency"`
 	BillingCycle                 string                 `json:"billingCycle"`
@@ -261,7 +263,7 @@ func publicAPISubscriptionsForUser(app core.App, userID string, limit int, rawCu
 	filter := "user = {:user}"
 	params := dbx.Params{"user": userID}
 	if cursorText := strings.TrimSpace(rawCursor); cursorText != "" {
-		cursor, err := parseSubscriptionCursorPayload(cursorText)
+		cursor, err := parsePublicSubscriptionCursorPayload(cursorText)
 		if err != nil {
 			return publicAPISubscriptionsResponse{}, errPublicAPIInvalidCursor
 		}
@@ -277,7 +279,7 @@ func publicAPISubscriptionsForUser(app core.App, userID string, limit int, rawCu
 	var nextCursor *string
 	if len(rows) > limit {
 		pageRows = rows[:limit]
-		cursor := encodeSubscriptionCursor(pageRows[len(pageRows)-1])
+		cursor := encodePublicSubscriptionCursor(pageRows[len(pageRows)-1])
 		nextCursor = &cursor
 	}
 	subscriptions := make([]publicAPISubscriptionResponse, 0, len(pageRows))
@@ -468,6 +470,8 @@ func publicAPISubscriptionFromRecord(record *core.Record) publicAPISubscriptionR
 		ID:                           record.Id,
 		Name:                         record.GetString("name"),
 		Logo:                         trimmedSubscriptionString(record.GetString("logo")),
+		Balance:                      trimmedSubscriptionString(record.GetString("balance")),
+		BalanceCurrency:              trimmedSubscriptionString(record.GetString("balanceCurrency")),
 		Price:                        moneyForRecord(record.Get("price")),
 		Currency:                     record.GetString("currency"),
 		BillingCycle:                 billingCycle,

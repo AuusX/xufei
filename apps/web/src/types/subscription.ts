@@ -6,9 +6,9 @@
  *
  * 注意： date-only、本地时间和 custom 周期是核心不变量；新增字段时要同步 Go schema/hooks 与前端 schema。
  */
-import type { ApiAppSettings } from "@renewlet/shared/schemas/settings";
+import type { EditableAppSettings } from "@renewlet/shared/schemas/settings";
 import { labelsFromCatalog } from "@/i18n/label-messages";
-import { labels, type LocalizedLabels } from '@/i18n/locales';
+import { labels, withDerivedLabels, type LocalizedLabels } from '@/i18n/locales';
 import { SUPPORTED_EXCHANGE_RATE_CURRENCIES, getIntlCurrencyOptionLabel } from '@/lib/currency-data';
 import type { DateOnly } from '@/lib/time/date-only';
 import type { CostSharing } from '@renewlet/shared/cost-sharing';
@@ -41,7 +41,7 @@ export const SUBSCRIPTION_STATUSES = SHARED_SUBSCRIPTION_STATUSES;
 export type SubscriptionStatus = SharedSubscriptionStatus;
 
 export const BILLING_CYCLES = SHARED_BILLING_CYCLES;
-/** 扣费周期（用于计算月度/年度支出与续费日期；one-time 表示买断/一次性购买）。 */
+/** 扣费周期；one-time 由服务期字段进一步区分长期有效与固定服务期。 */
 export type BillingCycle = SharedBillingCycle;
 
 export const CUSTOM_CYCLE_UNITS = SHARED_CUSTOM_CYCLE_UNITS;
@@ -182,6 +182,7 @@ export type OneTimeBuyoutSubscriptionCollectionItem = Exclude<
 >;
 
 type SubscriptionDetailDomainFields = {
+  updatedAt?: string | undefined;
   website: string | undefined;
   notes: string | undefined;
   tags: string[];
@@ -210,9 +211,14 @@ export type OneTimeBuyoutSubscription = Exclude<OneTimeSubscription, OneTimeFixe
 export type FixedCycleSubscription = RecurringCycleSubscription | OneTimeSubscription;
 
 type SubscriptionFormSubmissionFrom<T extends Subscription> = T extends Subscription
-  ? Omit<T, "id" | "pinned" | "extra" | "trialEndDate">
+  ? Omit<T, "id" | "pinned" | "extra" | "trialEndDate" | "updatedAt">
   : never;
 export type SubscriptionFormSubmission = SubscriptionFormSubmissionFrom<Subscription>;
+export type SubscriptionEditSubmission = SubscriptionFormSubmission & {
+  source: Subscription;
+  baseline?: SubscriptionFormSubmission;
+  trialEndDate?: DateOnly | null;
+};
 type SubscriptionDraftFrom<T extends SubscriptionFormSubmission> = T extends SubscriptionFormSubmission
   ? T & { pinned: boolean; extra?: Record<string, unknown> }
   : never;
@@ -234,7 +240,7 @@ export interface SubscriptionStats {
 export type PublicStatusCurrency = "inherit" | (string & {});
 export type SubscriptionPriceReferenceCurrency = "default" | (string & {});
 
-export type AppSettings = ApiAppSettings;
+export type AppSettings = EditableAppSettings;
 
 export const CATEGORY_LABELS: Record<BuiltInCategory, LocalizedLabels> = {
   productivity: labelsFromCatalog("category.productivity"),
@@ -371,9 +377,13 @@ export interface RepeatReminderWindowOption {
 /** 两个远端汇率来源共同支持的 146 种货币（用于默认列表与下拉选项）。 */
 export const CURRENCY_OPTIONS = SUPPORTED_EXCHANGE_RATE_CURRENCIES.map((value) => ({
   value,
-  labels: labels(
-    getIntlCurrencyOptionLabel(value, 'zh-CN'),
-    getIntlCurrencyOptionLabel(value, 'en-US'),
+  labels: withDerivedLabels(
+    labels(
+      getIntlCurrencyOptionLabel(value, 'zh-CN'),
+      getIntlCurrencyOptionLabel(value, 'en-US'),
+    ),
+    `currency.${value}`,
+    (locale) => getIntlCurrencyOptionLabel(value, locale),
   ),
   region: 'global',
 })) satisfies readonly CurrencyOption[];
@@ -427,4 +437,4 @@ export const REPEAT_REMINDER_WINDOW_OPTIONS = [
   { value: 'full', labels: labelsFromCatalog("repeat.windowFull") },
 ] as const satisfies readonly RepeatReminderWindowOption[];
 
-export const DEFAULT_SETTINGS: AppSettings = createDefaultAppSettings();
+export const DEFAULT_SETTINGS = createDefaultAppSettings();

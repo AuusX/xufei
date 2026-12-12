@@ -328,7 +328,7 @@ describe("Cloudflare auth settings initialization", () => {
       expiresAt: "2026-06-03T00:05:00.000Z",
       methods: ["totp"],
     });
-    expect(mocks.createMfaAuthTicket).toHaveBeenCalledWith(expect.anything(), "usr_mfa", ["totp"]);
+    expect(mocks.createMfaAuthTicket).toHaveBeenCalledWith(expect.anything(), "usr_mfa", ["totp"], undefined);
     expect(run).not.toHaveBeenCalled();
   });
 });
@@ -559,6 +559,25 @@ describe("Cloudflare app status", () => {
       setupEnabled: true,
       demoMode: false,
       turnstile: { enabled: false, siteKey: "" },
+    });
+  });
+
+  it("returns a stable unavailable error when a status dependency fails", async () => {
+    const env = envFixture(vi.fn());
+    env.DB.prepare = vi.fn(() => {
+      throw new Error("users table unavailable");
+    }) as unknown as D1Database["prepare"];
+
+    const response = await appStatus(new Request("https://renewlet.example/api/app/status"), env)
+      .catch((error: unknown) => toResponse(error));
+
+    expect(response.status).toBe(503);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await expect(response.json()).resolves.toMatchObject({
+      error: {
+        code: "APP_STATUS_UNAVAILABLE",
+        requestId: expect.any(String),
+      },
     });
   });
 });

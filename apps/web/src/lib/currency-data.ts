@@ -73,15 +73,21 @@ export function getIntlCurrencySymbol(currency: string, locale: Locale = DEFAULT
   }
 }
 
+// 只保留最近一种展示身份，语言或货币改变即重算；不持久化，也不随历史导入代码无限增长。
+let narrowSymbol: { currency: string; locale: Locale; value: string } | undefined;
+
 export function getIntlCurrencyNarrowSymbol(currency: string, locale: Locale = DEFAULT_LOCALE): string {
   try {
+    if (narrowSymbol?.currency === currency && narrowSymbol.locale === locale) return narrowSymbol.value;
     const parts = new Intl.NumberFormat(locale, {
       style: "currency",
       currency,
       currencyDisplay: "narrowSymbol",
       maximumFractionDigits: 0,
     }).formatToParts(0);
-    return parts.find((part) => part.type === "currency")?.value ?? currency;
+    const value = parts.find((part) => part.type === "currency")?.value ?? currency;
+    narrowSymbol = { currency, locale, value };
+    return value;
   } catch {
     return currency;
   }
@@ -93,6 +99,9 @@ export interface IntlCurrencyIdentityLabel {
   symbol: string;
   label: string;
 }
+
+// 只复用内置货币的 Intl 结果；账号配置的顺序、禁用状态和自定义标签仍由调用方读取。
+const currencyIdentities = new Map<string, IntlCurrencyIdentityLabel>();
 
 function isCurrencySymbolCode(symbol: string, code: string): boolean {
   return symbol.trim().toUpperCase() === code;
@@ -107,11 +116,14 @@ function formatCurrencyIdentityLabel(code: string, name: string, symbol: string)
 
 export function getIntlCurrencyIdentityLabel(currency: string, locale: Locale = DEFAULT_LOCALE): IntlCurrencyIdentityLabel {
   const code = currency.toUpperCase();
+  const key = `${locale}:${code}`;
+  const cached = currencyIdentities.get(key);
+  if (cached) return cached;
   const name = getIntlCurrencyName(code, locale);
   const symbol = getIntlCurrencySymbol(code, locale);
-  const label = formatCurrencyIdentityLabel(code, name, symbol);
-
-  return { code, name, symbol, label };
+  const identity = { code, name, symbol, label: formatCurrencyIdentityLabel(code, name, symbol) };
+  if (isSupportedExchangeRateCurrency(code)) currencyIdentities.set(key, identity);
+  return identity;
 }
 
 export function getIntlCurrencyOptionLabel(currency: string, locale: Locale = DEFAULT_LOCALE): string {

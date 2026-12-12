@@ -13,7 +13,8 @@ React 路由表 `apps/web/src/App.tsx` 和导航栏 `apps/web/src/components/hea
 
 ## 同步时如何工作
 
-`Sync Renewlet Upstream` 在把仓库镜像成上游、还原 workflow、写回 Cloudflare 配置之后，会执行：
+`Sync Renewlet Upstream` 仅允许在**非 `main` 的审查分支**手动触发，并接受锁定的上游版本 `upstream_ref`（如 `v0.3.40`）与可选 `expected_sha` 校验。
+在把仓库镜像成目标上游版本、还原 `.github/workflows/`、写回并断言 `wrangler.jsonc` 保留字段（含 `main` 与 D1/R2/Queue/vars）之后，会执行：
 
 ```bash
 for patch_file in patches/*.patch; do
@@ -38,12 +39,14 @@ git diff -- apps/web/src/App.tsx apps/web/src/components/header.tsx > patches/00
 
 ## 排查补丁冲突
 
-同步失败时，本地手动重放：
+同步失败时，在本地审查分支按锁定版本重放（不要在 `main` 直接操作）：
 
 ```bash
-git fetch upstream main
-git restore --source FETCH_HEAD --staged --worktree -- ':/' ':(exclude)apps/web/src/custom' # ……其余 exclude
+git fetch --no-tags upstream v0.3.40
+UPSTREAM_COMMIT="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+# 核对 UPSTREAM_COMMIT 与预期版本 SHA 一致后镜像（保留 .upstream-sync-keep 中全部路径）：
+git restore --source "${UPSTREAM_COMMIT}" --staged --worktree -- ':/' ':(exclude).upstream-sync-keep' ':(exclude)apps/web/src/custom' # ……其余 exclude
 git apply --3way patches/0001-register-carpool-nav.patch   # 看冲突在哪
-# 手工改好核心文件后，重新生成补丁覆盖旧的：
-git diff -- apps/web/src/App.tsx apps/web/src/components/header.tsx > patches/0001-register-carpool-nav.patch
+# 手工改好核心文件后，基于目标上游版本重新生成补丁覆盖旧的：
+git diff "${UPSTREAM_COMMIT}" -- apps/web/src/App.tsx apps/web/src/components/header.tsx > patches/0001-register-carpool-nav.patch
 ```

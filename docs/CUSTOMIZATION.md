@@ -26,14 +26,14 @@ pnpm monorepo：
 
 ## 2. 上游同步为什么会“吃掉”你的改动
 
-`Sync Renewlet Upstream`（`.github/workflows/sync-renewlet-upstream.yml`）不是 `git merge`
-（本仓库与上游**没有共同历史**，是 Deploy Button 快照，无法正常 merge），而是**整树镜像**：
+`Sync Renewlet Upstream`（`.github/workflows/sync-renewlet-upstream.yml`）不是历史合并
+（本仓库与上游**没有共同历史**，是 Deploy Button 快照，无法正常 merge），而是按**锁定版本（tag / commit）**做**整树镜像**：
 
-```
-git restore --source upstream/main --staged --worktree :/
+```bash
+git restore --source "${upstream_commit}" --staged --worktree -- ':/' "${exclude_args[@]}"
 ```
 
-它把工作树**整体还原成上游**：上游没有的文件被**删除**，你改过的上游文件被**还原**。
+它会把除排除清单外的工作树**整体还原成目标上游版本**：上游没有的文件被**删除**，你改过的上游文件被**还原**。
 所以任何“散落在上游目录里”的自定义改动，下次同步都会消失。
 
 ---
@@ -41,18 +41,19 @@ git restore --source upstream/main --staged --worktree :/
 ## 3. 三层保护（本仓库已改造）
 
 ### Layer 1 — 排除层：`.upstream-sync-keep`
-清单里的路径（含整棵子目录）在镜像时用 `git pathspec :(exclude)` 跳过，**永不被上游覆盖/删除**。
-新增自定义目录时，务必同步登记到这个文件。
+清单里的路径（含整棵子目录与定制测试文件，如 `e2e/cloudflare-check/carpool.spec.ts`）在镜像时用 `git pathspec :(exclude)` 跳过，**永不被上游覆盖/删除**。
+新增自定义目录或独立定制测试文件时，务必同步登记到这个文件。
 
 ### Layer 2 — Cloudflare 配置字段级保留
-`wrangler.jsonc` **不**放进排除清单（否则收不到上游对兼容日期 / assets 的改进），
-而是由 workflow 在镜像后**把你的这些字段写回**：
+`wrangler.jsonc` **不**放进排除清单（否则收不到上游对兼容日期 / `upload_source_maps` / `alias` / `observability` / `assets` 等改进），
+而是由 workflow 在镜像后**把你的这些字段写回并做一致性断言**：
 
 - `name`（Worker 名）
-- `main`（Worker 入口；默认即上游 `index.ts`，保留只为你日后想换自定义入口时不被覆盖）
-- D1 `database_name` / `database_id`
+- `main`（Worker 入口；同步前后均断言非空且与原配置一致，防止被上游入口变更静默覆盖）
+- D1 `database_name` / `database_id`（同步前后均断言非空且不为上游占位 UUID `00000000-0000-0000-0000-000000000000`）
 - R2 `bucket_name`
-- `vars`（你的值优先，上游新增的 var 会并入）
+- Queue `MEDIA_ICON_INDEX_REFRESH_QUEUE` 队列名及对应 consumer 的 `dead_letter_queue`
+- `vars`（你的值优先，上游新增的默认 var 会并入）
 
 > 需要保留更多 wrangler 字段（如自定义 `routes`）时，改 workflow 里两处 node 块的 `preserved` 对象即可。
 
@@ -63,26 +64,27 @@ git restore --source upstream/main --staged --worktree :/
 
 ---
 
-## 4. 一次上游同步会发生什么（改造后）
+## 4. 一次上游同步会发生什么（锁定版本 + 审查分支）
 
-1. 手动在 GitHub Actions 触发 `Sync Renewlet Upstream`。
-2. 备份 `.github/workflows/`，抓取 `wrangler.jsonc` 的保留字段。
-3. 镜像上游，但 `:(exclude)` 掉 `.upstream-sync-keep` 里的路径。
-4. 还原 workflow 目录、写回 wrangler 保留字段。
-5. 重新应用 `patches/*.patch`（失败即中止）。
-6. commit 并 push 到触发分支（默认 `main`）→ Cloudflare Builds 部署。
+1. 在 GitHub Actions 选择**非生产审查分支**（如 `upstream-sync` 或 `upgrade/renewlet-vX.Y.Z`）手动触发 `Sync Renewlet Upstream`。
+   - **生产分支保护**：如果在 `main` 上触发，workflow 会立即报错退出，禁止直接写回生产分支。
+   - **锁定版本与 SHA 核对**：填写目标上游版本 `upstream_ref`（如 `v0.3.40`），建议同时填写 40 位完整 `expected_sha`；解析出的 commit SHA 不匹配时立即中止。
+2. 备份 `.github/workflows/`，读取并校验 `wrangler.jsonc` 的保留字段（含 `main` 与非占位 D1 `database_id`）。
+3. `git fetch --no-tags upstream "${upstream_ref}"` 并校验 commit SHA。
+4. 镜像目标上游版本的文件树，但用 `:(exclude)` 跳过 `.upstream-sync-keep` 里的全部路径。
+5. 还原 `.github/workflows/`、写回并断言 `wrangler.jsonc` 保留字段。
+6. 按序重新应用 `patches/*.patch`（任一失败即中止，不 commit、不 push）。
+7. commit 并 push 到当前审查分支；经差异审查与校验后再通过 PR 合并到 `main` 触发部署。
 
-### （可选）审核式同步
-若想“上游更新先审核再上线”，不要在 `main` 上触发，而是：
+### 标准审核式同步流程
 
-```
-# 一次性建分支
+```bash
+# 一次性建审查分支（或按版本建 upgrade/renewlet-vX.Y.Z）
 git switch -c upstream-sync && git push -u origin upstream-sync
 ```
 
-之后在 Actions 里**选择 `upstream-sync` 分支**运行 `Sync Renewlet Upstream`，它会 push 到
-`upstream-sync`；在 GitHub 开 `upstream-sync → main` 的 PR，diff 里只会出现**上游变更**
-（你的自定义目录被排除，不参与 diff），看过无误再合并，Cloudflare 才部署生产。
+在 GitHub Actions 里**选择该审查分支**运行 `Sync Renewlet Upstream`，指定 `upstream_ref`（如 `v0.3.40`）与 `expected_sha`；
+workflow 会把结果 push 到该审查分支。核对差异、补丁、配置与测试无误后再开 PR 合并到 `main`。
 
 ---
 
@@ -121,10 +123,11 @@ git switch -c upstream-sync && git push -u origin upstream-sync
 | 部件 | 位置 |
 |---|---|
 | 拼车 API（`/api/custom/carpool/*`） | `apps/worker/src/custom/carpool/routes.ts` |
-| Worker 路由挂载补丁 | `patches/0002-mount-carpool-routes.patch`（index.ts 两行） |
+| Worker 路由挂载补丁 | `patches/0002-mount-carpool-routes.patch`（`index.ts`：路由挂载、拼车路径同源校验与产品路由对等排除；定时任务统一走新版 `runCronTick` 预算接入） |
 | overlay 表（懒建） | `apps/worker/src/custom/carpool/store.ts` |
 | 前端栏目 | `apps/web/src/custom/carpool/` |
 | 路由/导航注册补丁 | `patches/0001-register-carpool-nav.patch` |
+| UI / i18n 守卫排除补丁 | `patches/0003-exempt-custom-dir-from-product-ui-guards.patch` |
 
 数据流：
 

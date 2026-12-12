@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router";
 import { assertDateOnly } from "@/lib/time/date-only";
 import {
   subscriptionCycleFixture,
@@ -58,6 +59,11 @@ vi.mock("@/hooks/use-subscriptions", () => ({
   useSubscriptionIndex: mocks.useSubscriptionIndex,
   useSubscriptionFacets: mocks.useSubscriptionFacets,
   useSubscriptionDetail: () => ({ data: undefined, error: null, isPending: false }),
+}));
+
+// 复制操作不依赖公开页管理状态；明确固定该边界，避免页面挂载时隐式发送请求。
+vi.mock("@/hooks/use-public-status-page", () => ({
+  usePublicStatusPageStatus: () => ({ data: { enabled: false }, isSuccess: true }),
 }));
 
 vi.mock("@/hooks/use-settings", () => ({
@@ -120,15 +126,15 @@ vi.mock("@/modules/subscriptions/application/use-subscription-export", () => ({
 }));
 
 vi.mock("@/modules/subscriptions/application/use-subscription-filters", () => ({
-  useSubscriptionFilters: (subscriptions: Subscription[]) => ({
+  useSubscriptionFilters: () => ({
     searchQuery: "",
     setSearchQuery: vi.fn(),
     selectedCategories: [],
     setSelectedCategories: vi.fn(),
     statusFilter: "all",
     setStatusFilter: vi.fn(),
-    renewalFilter: "all",
-    setRenewalFilter: vi.fn(),
+    paymentTypeFilter: "all",
+    setPaymentTypeFilter: vi.fn(),
     sortOption: "default",
     setSortOption: vi.fn(),
     selectedTags: [],
@@ -146,13 +152,12 @@ vi.mock("@/modules/subscriptions/application/use-subscription-filters", () => ({
     },
     setAdvancedFilters: vi.fn(),
     allTags: [],
-    filteredSubscriptions: subscriptions,
-    filterSubscriptionsForDisplay: (items: Subscription[]) => items,
     sortSubscriptionsForDisplay: (items: Subscription[]) => items,
     subscriptionListFilters: undefined,
     hasActiveFilters: false,
     hasActiveAdvancedFilters: false,
-    hasActiveControls: false,
+    hasCustomSort: false,
+    needsCollectionIndex: false,
     toggleCategory: vi.fn(),
     clearSelectedCategories: vi.fn(),
     toggleTag: vi.fn(),
@@ -191,7 +196,6 @@ vi.mock("@/components/subscription-category-filter", () => ({
 }));
 
 vi.mock("@/components/subscription-tag-filter-drawer", () => ({
-  SelectedTagScroller: () => null,
   SubscriptionTagFilterDrawer: () => null,
   SubscriptionTagFilterPopover: () => null,
 }));
@@ -285,7 +289,9 @@ function renderSubscriptionsPage() {
   return render(
     <div id="root">
       <QueryClientProvider client={queryClient}>
-        <Subscriptions />
+        <MemoryRouter>
+          <Subscriptions />
+        </MemoryRouter>
       </QueryClientProvider>
     </div>,
   );

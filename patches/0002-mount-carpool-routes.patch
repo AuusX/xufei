@@ -1,17 +1,27 @@
 diff --git a/apps/worker/src/index.ts b/apps/worker/src/index.ts
-index 7f67c1e2..a81122f3 100644
+index 02acd9cf..efe86729 100644
 --- a/apps/worker/src/index.ts
 +++ b/apps/worker/src/index.ts
-@@ -104,6 +104,8 @@ import { systemRestart, systemUpdate, systemUpdateStatus, systemVersion } from "
- import { errorResponse, methodNotAllowed, requestLocale, requireSameOriginUnsafe, successJson, toResponse, type AppLocale } from "./http";
+@@ -105,6 +105,7 @@ import { systemRestart, systemUpdate, systemUpdateStatus, systemVersion } from "
+ import { errorResponse, HttpError, methodNotAllowed, requestLocale, requireSameOriginUnsafe, successJson, toResponse, type AppLocale } from "./http";
  import { serverText } from "./server-i18n";
  import type { Env } from "./types";
 +import { registerCarpoolRoutes } from "./custom/carpool/routes";
-+import { runCarpoolReminders } from "./custom/carpool/reminders";
  
  type AppBindings = {
    Bindings: Env;
-@@ -148,6 +150,9 @@ app.notFound((context) => {
+@@ -134,8 +135,8 @@ const app = newAppRouter();
+ app.use("*", async (context, next) => {
+   // locale 必须在全局 middleware 设置，404/405/onError 这类未进入业务 handler 的响应也依赖它。
+   context.set("locale", requestLocale(context.req.raw));
+-  // CSRF 的同源检查只约束浏览器产品 API；Public API、Telegram、ICS 和 Cron 都有自己的 bearer/secret 边界。
+-  if (context.req.path.startsWith("/api/app/")) {
++  // CSRF 的同源检查只约束浏览器产品 API（含二次开发拼车 API）；Public API、Telegram、ICS 和 Cron 都有自己的 bearer/secret 边界。
++  if (context.req.path.startsWith("/api/app/") || context.req.path.startsWith("/api/custom/carpool/")) {
+     requireSameOriginUnsafe(context.req.raw, context.get("locale"));
+   }
+   await next();
+@@ -149,6 +150,9 @@ app.notFound((context) => {
    return errorResponse(404, serverText(locale, "common.notFound"), "NOT_FOUND");
  });
  
@@ -21,21 +31,13 @@ index 7f67c1e2..a81122f3 100644
  defineRoute(app, "/calendar/renewals.ics", {
    GET: (context) => calendarFeedIcs(context.req.raw, context.env),
  });
-@@ -391,6 +396,9 @@ export function workerProductRouteManifest(): RuntimeRouteManifestEntry[] {
+@@ -406,6 +410,9 @@ export function workerProductRouteManifest(): RuntimeRouteManifestEntry[] {
      const method = route.method.toUpperCase();
      if (!isRouteMethod(method)) continue;
      const path = normalizeRuntimeRoutePath(route.path);
-+    // 二次开发路由（/api/custom/*）不进产品路由对等清单：该清单用于 Worker 与 Go 两套产品运行时对账，
-+    // 自定义功能只存在于 Worker 侧，收进来会被 check:route-parity 判成「Go 端缺失」。
-+    if (path.startsWith("/api/custom/")) continue;
++    // 二次开发拼车路由（/api/custom/carpool/*）不进产品路由对等清单：该清单用于 Worker 与 Go 两套产品运行时对账，
++    // 自定义拼车接口只存在于 Worker 侧，收进来会被 check:route-parity 判成「Go 端缺失」。
++    if (path.startsWith("/api/custom/carpool/")) continue;
      const methods = methodsByPath.get(path) ?? new Set<RouteMethod>();
      methods.add(method);
      methodsByPath.set(path, methods);
-@@ -414,6 +422,7 @@ async function runScheduledTasks(env: Env): Promise<void> {
-   await runScheduledPhase("auto_renew_subscriptions", () => renewAutoSubscriptionsForAllUsers(env));
-   await runScheduledPhase("notifications", () => runScheduledNotifications(env));
-   await runScheduledPhase("cloud_backups", () => runDueCloudBackups(env));
-+  await runScheduledPhase("carpool_reminders", () => runCarpoolReminders(env));
- }
- 
- async function runScheduledPhase(phase: string, task: () => Promise<unknown>): Promise<void> {

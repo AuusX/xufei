@@ -4,6 +4,7 @@ import { dirname, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
+import { LOCALE_PREFERENCES } from "@renewlet/shared/i18n-config";
 import {
   captureBookmark,
   deploymentRecoveryCommand,
@@ -19,13 +20,13 @@ import {
   writeWranglerConfig,
   type WranglerConfig,
 } from "./cloudflare-wrangler-config";
+import { SUBSCRIPTION_DERIVED_BACKFILL_NAME } from "./cloudflare-derived-backfill-state";
+import { readActiveWorkerDeployment, type ActiveDeployment } from "./cloudflare-worker-deployment";
+
+import { assertWorkerCrons, maintenanceCheckpoint, workerControlRequest, type MaintenanceCheckpoint } from "./cloudflare-maintenance";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const drainWindowMs = 15 * 60 * 1000;
-
-interface ActiveDeployment {
-  versionId: string;
-}
 
 interface D1TriggerDefinition {
   name: string;
@@ -47,8 +48,9 @@ export interface DeploymentOperations {
   ensureQueues(): Promise<void>;
   readActiveDeployment(): Promise<ActiveDeployment | undefined>;
   readAppliedExclusiveMigrations(names: readonly string[]): Promise<Set<string>>;
+  readPendingDerivedBackfill(): Promise<boolean>;
   captureBookmark(): Promise<string>;
-  deployMaintenance(): Promise<ActiveDeployment>;
+  deployMaintenance(context: MaintenanceCheckpoint): Promise<ActiveDeployment>;
   waitForBackgroundDrain(): Promise<void>;
   applyMigrations(): Promise<void>;
   verifyDatabase(names: readonly string[]): Promise<void>;
@@ -59,7 +61,7 @@ export interface DeploymentOperations {
   recordRecoveryHint(bookmark: string, versionId: string): void;
 }
 
-function exclusiveMigrationNames(): string[] {
+export function exclusiveMigrationNames(): string[] {
   return readdirSync(resolve(repoRoot, "apps/worker/migrations"))
     .filter((name) => /^\d{4}_exclusive_[a-z0-9_]+\.sql$/.test(name))
     .sort();
@@ -92,36 +94,47 @@ async function containAfterDatabaseWrite(
 ): Promise<never> {
   operations.recordRecoveryHint(bookmark, previous.versionId);
   try {
-    await operations.deployMaintenance();
+    await operations.deployMaintenance({ workerVersion: previous.versionId, bookmark });
   } catch (maintenanceError) {
     throw combineFailure(failure, maintenanceError, "Re-deploying maintenance mode");
   }
   throw failure;
 }
 
-/** 排他 migration 只有在旧后台执行完全排空后才能首次写 D1；写入后任何失败都保持 fail-closed。 */
+/** 排他 migration 或 v5 派生回填都必须在旧后台完全排空后首次写 D1；写入后任何失败都保持 fail-closed。 */
 export async function runCloudflareDeployment(operations: DeploymentOperations, names: readonly string[]): Promise<void> {
   await operations.prepare();
   await operations.ensureQueues();
 
-  const previous = await operations.readActiveDeployment();
+  const active = await operations.readActiveDeployment();
+  const previous = active && { versionId: active.maintenance?.workerVersion ?? active.versionId };
   const applied = await operations.readAppliedExclusiveMigrations(names);
-  const pending = names.filter((name) => !applied.has(name));
-  const bookmark = await operations.captureBookmark();
-  operations.recordCheckpoint(bookmark, previous?.versionId);
-
+  const exclusive = names.some((name) => !applied.has(name)) || await operations.readPendingDerivedBackfill();
+  let bookmark: string;
   let maintenanceVersion: string | undefined;
-  if (pending.length > 0 && previous !== undefined) {
+  if (previous && (exclusive || active?.maintenance)) {
+    // 首次发布只在排空后冻结恢复点；重跑时已封存的 bookmark 可能早于部分提交，必须原样沿用。
+    const checkpoint = active?.maintenance ?? { workerVersion: previous.versionId };
     try {
-      maintenanceVersion = (await operations.deployMaintenance()).versionId;
-      if (maintenanceVersion === previous.versionId) {
-        throw new Error("Maintenance deployment did not replace the previous Worker version");
-      }
+      const maintenance = await operations.deployMaintenance(checkpoint);
+      if (maintenance.versionId === previous.versionId) throw new Error("Maintenance deployment did not replace the previous Worker version");
+      maintenanceVersion = maintenance.versionId;
       await operations.waitForBackgroundDrain();
+      bookmark = checkpoint.bookmark ?? await operations.captureBookmark();
+      if (!checkpoint.bookmark) {
+        maintenanceVersion = (await operations.deployMaintenance({ ...checkpoint, bookmark })).versionId;
+      }
     } catch (error) {
-      await restoreBeforeDatabaseWrite(operations, previous, error);
+      if (checkpoint.bookmark) {
+        operations.recordRecoveryHint(checkpoint.bookmark, previous.versionId);
+        throw error;
+      }
+      return await restoreBeforeDatabaseWrite(operations, previous, error);
     }
+  } else {
+    bookmark = await operations.captureBookmark();
   }
+  operations.recordCheckpoint(bookmark, previous?.versionId);
 
   // migration runner 的 Feed prepare 是本轮首次 D1 写入；调用一旦开始就不能假设失败前没有部分提交。
   try {
@@ -142,14 +155,14 @@ export async function runCloudflareDeployment(operations: DeploymentOperations, 
 export async function runCloudflareRecovery(operations: DeploymentOperations, options: RecoveryOptions): Promise<void> {
   await operations.prepare();
   await operations.ensureQueues();
-  await operations.deployMaintenance();
+  await operations.deployMaintenance({ workerVersion: options.workerVersion, bookmark: options.bookmark });
   await operations.waitForBackgroundDrain();
   await operations.restoreDatabase(options.bookmark);
   try {
     await operations.restoreWorker(options.workerVersion);
   } catch (error) {
     try {
-      await operations.deployMaintenance();
+      await operations.deployMaintenance({ workerVersion: options.workerVersion, bookmark: options.bookmark });
     } catch (maintenanceError) {
       throw combineFailure(error, maintenanceError, "Re-deploying maintenance mode after recovery");
     }
@@ -210,22 +223,6 @@ function parseJson(text: string, context: string): unknown {
   }
 }
 
-function parseActiveDeployment(value: unknown): ActiveDeployment {
-  if (!isJsonObject(value) || !Array.isArray(value["versions"])) {
-    throw new Error("Wrangler deployment status returned an invalid object");
-  }
-  const versions = value["versions"];
-  if (versions.length !== 1 || !isJsonObject(versions[0])) {
-    throw new Error("Renewlet deployment requires one active Worker version at 100% traffic");
-  }
-  const versionId = versions[0]["version_id"];
-  const percentage = versions[0]["percentage"];
-  if (typeof versionId !== "string" || versionId.length === 0 || percentage !== 100) {
-    throw new Error("Renewlet deployment requires one active Worker version at 100% traffic");
-  }
-  return { versionId: safeWorkerVersion(versionId) };
-}
-
 function parseD1NameRow(value: unknown): string {
   if (!isJsonObject(value) || typeof value["name"] !== "string") {
     throw new Error("Cloudflare D1 migration query returned an invalid row");
@@ -251,29 +248,49 @@ function normalizeD1TriggerSQL(value: string): string {
   return value.trim().replace(/;\s*$/, "").replace(/\s+/g, " ");
 }
 
-/** 不变量期望值直接来自不可变 migration，避免在部署器里复制第二份 trigger 契约。 */
+/** guard 以排他迁移的最终定义为准；替换必须在同一份迁移中先 DROP 再 CREATE，不能放宽线上漂移校验。 */
 export function exclusiveMigrationTriggerDefinitions(names: readonly string[]): Map<string, string> {
   const definitions = new Map<string, string>();
   const triggerPattern = new RegExp(
-    String.raw`(CREATE\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z][A-Za-z0-9_]*)\b[\s\S]*?\bEND\s*;)`,
+    String.raw`DROP\s+TRIGGER\s+(?:IF\s+EXISTS\s+)?([A-Za-z][A-Za-z0-9_]*)\s*;|(CREATE\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z][A-Za-z0-9_]*)\b[\s\S]*?\bEND\s*;)`,
     "gi",
   );
-  for (const name of names) {
+  for (const name of [...names].sort()) {
     if (!/^\d{4}_exclusive_[a-z0-9_]+\.sql$/.test(name)) {
       throw new Error(`Invalid exclusive migration name: ${name}`);
     }
     const migration = readFileSync(resolve(repoRoot, "apps/worker/migrations", name), "utf8");
+    const dropped = new Set<string>();
     for (const match of migration.matchAll(triggerPattern)) {
-      const triggerName = match[2];
-      const sql = match[1];
-      if (!triggerName || !sql || definitions.has(triggerName)) {
+      const droppedName = match[1];
+      if (droppedName) {
+        dropped.add(droppedName);
+        continue;
+      }
+      const triggerName = match[3];
+      const sql = match[2];
+      if (!triggerName || !sql || (definitions.has(triggerName) && !dropped.has(triggerName))) {
         throw new Error(`Exclusive migration trigger definition is ambiguous: ${triggerName ?? name}`);
       }
       definitions.set(triggerName, normalizeD1TriggerSQL(sql));
+      dropped.delete(triggerName);
+    }
+    if (dropped.size > 0) {
+      throw new Error(`Exclusive migration must recreate dropped triggers: ${[...dropped].join(", ")}`);
     }
   }
   return definitions;
 }
+
+// 数据校验与运行时共享语言集合；trigger 仍单独对照不可变迁移全文，新增语言不能悄悄绕过数据库升级。
+export const settingsLocaleInvariantQuery = `SELECT COUNT(*) AS count FROM settings WHERE CASE
+  WHEN json_valid(settings_json) = 0 THEN 1
+  WHEN json_type(settings_json) IS NOT 'object' THEN 1
+  WHEN EXISTS (SELECT 1 FROM json_each(settings_json) GROUP BY key HAVING COUNT(*) > 1) THEN 1
+  WHEN json_type(settings_json, '$.locale') IS NOT NULL THEN 1
+  WHEN json_type(settings_json, '$.localePreference') IS NOT 'text' THEN 1
+  WHEN json_extract(settings_json, '$.localePreference') NOT IN (${LOCALE_PREFERENCES.map((locale) => `'${locale.replaceAll("'", "''")}'`).join(", ")}) THEN 1
+  ELSE 0 END = 1`;
 
 /** 同名 trigger 也必须逐定义一致，marker 和对象数量都不能证明数据库 guard 未被弱化。 */
 export function assertD1TriggerDefinitions(
@@ -324,15 +341,34 @@ function workerConsumerExists(payload: unknown, workerName: string): boolean {
     && (consumer["script_name"] === workerName || consumer["script"] === workerName || consumer["service"] === workerName));
 }
 
-async function restoreQueueConsumers(configPath: string): Promise<void> {
+async function reconcileQueueConsumers(configPath: string, enabled: boolean): Promise<void> {
   const config = readWranglerConfig(configPath);
   const workerName = requiredString(config, "name", "Wrangler config");
-  for (const consumer of configuredQueueConsumers(config)) {
+  const consumers = configuredQueueConsumers(config);
+  const queues = new Map(consumers.map(consumer => [requiredString(consumer, "queue", "Queue consumer"), consumer]));
+  // DLQ 可能残留旧版本的消费者；仅解绑这个 Worker，在恢复时只启用正常配置明确列出的队列。
+  for (const consumer of consumers) {
+    const dlq = consumer["dead_letter_queue"];
+    if (typeof dlq === "string" && !queues.has(dlq)) queues.set(dlq, { queue: dlq });
+  }
+  for (const consumer of queues.values()) {
     const queue = requiredString(consumer, "queue", "Queue consumer");
-    const listed = await requirePnpm([
-      "exec", "wrangler", "queues", "consumer", "worker", "list", queue, "--json", "--config", configPath,
-    ]);
-    if (workerConsumerExists(parseJson(listed.stdout, "Wrangler Queue consumer list"), workerName)) continue;
+    const exists = async () => {
+      const listed = await requirePnpm(["exec", "wrangler", "queues", "consumer", "worker", "list", queue, "--json", "--config", configPath]);
+      const consumers = parseJson(listed.stdout, "Wrangler Queue consumer list");
+      if (!Array.isArray(consumers) || consumers.some((entry) => !isJsonObject(entry)
+        || entry["type"] !== "worker" || [entry["script_name"], entry["script"], entry["service"]].every((name) => typeof name !== "string"))) {
+        throw new Error("Invalid Worker Queue consumer list");
+      }
+      return workerConsumerExists(consumers, workerName);
+    };
+    const shouldConsume = enabled && consumers.includes(consumer);
+    if (await exists() === shouldConsume) continue;
+    if (!shouldConsume) {
+      await requirePnpm(["exec", "wrangler", "queues", "consumer", "worker", "remove", queue, workerName, "--config", configPath]);
+      if (await exists()) throw new Error(`Queue consumer still attached: ${queue}`);
+      continue;
+    }
     const args = ["exec", "wrangler", "queues", "consumer", "worker", "add", queue, workerName, "--config", configPath];
     appendNumberFlag(args, "--batch-size", optionalNumber(consumer, "max_batch_size"));
     appendNumberFlag(args, "--batch-timeout", optionalNumber(consumer, "max_batch_timeout"));
@@ -342,6 +378,7 @@ async function restoreQueueConsumers(configPath: string): Promise<void> {
     const deadLetterQueue = consumer["dead_letter_queue"];
     if (typeof deadLetterQueue === "string" && deadLetterQueue.length > 0) args.push("--dead-letter-queue", deadLetterQueue);
     await requirePnpm(args);
+    if (!await exists()) throw new Error(`Queue consumer not restored: ${queue}`);
   }
 }
 
@@ -356,17 +393,25 @@ function deploymentSummary(bookmark: string, versionId?: string): string {
 }
 
 function createOperations(options: DeployOptions): DeploymentOperations {
-  const environment = { ...process.env, CI_WRANGLER_CONFIG: options.configPath };
+  const environment: NodeJS.ProcessEnv = { ...process.env, CI_WRANGLER_CONFIG: options.configPath };
   const d1 = createD1OperationsClient({ target: "remote", configPath: options.configPath });
 
+  const config = readWranglerConfig(options.configPath);
+  const access = { accountId: environment["CLOUDFLARE_ACCOUNT_ID"]?.trim() ?? "",
+    apiToken: environment["CLOUDFLARE_API_TOKEN"]?.trim() ?? "", workerName: requiredString(config, "name", "Wrangler config") };
+  const control = (path: string, init?: RequestInit) => workerControlRequest(access.accountId, access.apiToken, access.workerName, path, init);
   const readActiveDeployment = async (): Promise<ActiveDeployment | undefined> => {
-    const result = await runPnpm(["exec", "wrangler", "deployments", "status", "--json", "--config", options.configPath]);
-    if (result.status !== 0) {
-      const output = `${result.stderr}\n${result.stdout}`;
-      if (/has no deployments|script[_ -]?not[_ -]?found|worker.+not found/i.test(output)) return undefined;
-      throw commandFailure("wrangler deployments status", result);
-    }
-    return parseActiveDeployment(parseJson(result.stdout, "Wrangler deployment status"));
+    const active = await readActiveWorkerDeployment(access);
+    if (!active) return undefined;
+    const maintenance = maintenanceCheckpoint(await control(`versions/${active.versionId}`));
+    return maintenance ? { ...active, maintenance } : active;
+  };
+  const restoreTriggers = async () => {
+    await reconcileQueueConsumers(options.configPath, true);
+    const triggers = config["triggers"];
+    const crons = isJsonObject(triggers) ? triggers["crons"] : [];
+    if (!Array.isArray(crons) || crons.some((cron) => typeof cron !== "string")) throw new Error("Invalid configured Cron triggers");
+    assertWorkerCrons(await control("schedules"), crons as string[]);
   };
 
   const readAppliedExclusiveMigrations = async (names: readonly string[]): Promise<Set<string>> => {
@@ -385,10 +430,27 @@ function createOperations(options: DeployOptions): DeploymentOperations {
     return new Set(rows);
   };
 
+  const readPendingDerivedBackfill = async (): Promise<boolean> => {
+    // 这里只做 marker 快速门禁决定是否停写；列签名、派生不变量和外键仍由回填脚本完整校验，避免部署前重复全量扫描。
+    const table = await d1.query(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'subscription_derived_backfills' LIMIT 1",
+      [],
+      parseD1NameRow,
+    );
+    if (table.length === 0) return true;
+    const marker = await d1.query(
+      "SELECT name FROM subscription_derived_backfills WHERE name = ? LIMIT 1",
+      [SUBSCRIPTION_DERIVED_BACKFILL_NAME],
+      parseD1NameRow,
+    );
+    return marker.length === 0;
+  };
+
   const deploy = async (configPath: string, message: string): Promise<ActiveDeployment> => {
-    await requirePnpm(["exec", "wrangler", "deploy", "--message", message, "--config", configPath]);
+    const result = await requirePnpm(["exec", "wrangler", "deploy", "--message", message, "--config", configPath]);
+    const published = /^Current Version ID:\s*([a-zA-Z0-9-]+)\s*$/m.exec(result.stdout)?.[1];
     const active = await readActiveDeployment();
-    if (active === undefined) throw new Error("Worker deploy completed without an active deployment");
+    if (!published || active?.versionId !== published) throw new Error("Published Worker version does not match the active deployment");
     return active;
   };
 
@@ -403,11 +465,23 @@ function createOperations(options: DeployOptions): DeploymentOperations {
     },
     readActiveDeployment,
     readAppliedExclusiveMigrations,
+    readPendingDerivedBackfill,
     async captureBookmark() {
       return await captureBookmark(options.configPath);
     },
-    async deployMaintenance() {
-      return await deploy(options.maintenanceConfigPath, "Renewlet exclusive migration maintenance mode");
+    async deployMaintenance(context) {
+      const maintenance = createMaintenanceWranglerConfig(config);
+      maintenance["vars"] = { ...(isJsonObject(maintenance["vars"]) ? maintenance["vars"] : {}),
+        RENEWLET_RECOVERY_WORKER: context.workerVersion, ...(context.bookmark ? { RENEWLET_RECOVERY_BOOKMARK: context.bookmark } : {}) };
+      writeWranglerConfig(options.maintenanceConfigPath, maintenance);
+      const active = await deploy(options.maintenanceConfigPath, "Renewlet exclusive migration maintenance mode");
+      if (active.maintenance?.workerVersion !== context.workerVersion || active.maintenance.bookmark !== context.bookmark) {
+        throw new Error("Active Worker does not carry the expected maintenance checkpoint");
+      }
+      await control("schedules", { method: "PUT", body: "[]" });
+      assertWorkerCrons(await control("schedules"), []);
+      await reconcileQueueConsumers(options.configPath, false);
+      return active;
     },
     async waitForBackgroundDrain() {
       console.log("Waiting 15 minutes for in-flight Cron and Queue invocations to drain.");
@@ -420,14 +494,7 @@ function createOperations(options: DeployOptions): DeploymentOperations {
       const applied = await readAppliedExclusiveMigrations(names);
       if (names.some((name) => !applied.has(name))) throw new Error("Cloudflare D1 exclusive migration marker is missing");
       const invalid = await d1.query(
-        `SELECT COUNT(*) AS count FROM settings WHERE CASE
-          WHEN json_valid(settings_json) = 0 THEN 1
-          WHEN json_type(settings_json) IS NOT 'object' THEN 1
-          WHEN EXISTS (SELECT 1 FROM json_each(settings_json) GROUP BY key HAVING COUNT(*) > 1) THEN 1
-          WHEN json_type(settings_json, '$.locale') IS NOT NULL THEN 1
-          WHEN json_type(settings_json, '$.localePreference') IS NOT 'text' THEN 1
-          WHEN json_extract(settings_json, '$.localePreference') NOT IN ('auto', 'zh-CN', 'en-US') THEN 1
-          ELSE 0 END = 1`,
+        settingsLocaleInvariantQuery,
         [],
         parseD1CountRow,
       );
@@ -445,14 +512,17 @@ function createOperations(options: DeployOptions): DeploymentOperations {
       }
     },
     async deployNormal() {
-      return await deploy(options.configPath, "Renewlet normal service");
+      const active = await deploy(options.configPath, "Renewlet normal service");
+      if (active.maintenance) throw new Error("Final Worker still serves maintenance mode");
+      await restoreTriggers();
+      return active;
     },
     async restoreWorker(versionId) {
       await requirePnpm([
         "exec", "wrangler", "rollback", versionId, "--yes", "--message", "Restore Renewlet before exclusive D1 migration", "--config", options.configPath,
       ]);
       await requirePnpm(["exec", "wrangler", "triggers", "deploy", "--config", options.configPath]);
-      await restoreQueueConsumers(options.configPath);
+      await restoreTriggers();
       const active = await readActiveDeployment();
       if (active?.versionId !== versionId) throw new Error("Previous Worker version was not restored");
     },

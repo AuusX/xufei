@@ -11,7 +11,7 @@ import { formatTimeZoneOffset } from "@/lib/time/time-zone";
 import { getIntlCurrencyIdentityLabel } from "@/lib/currency-data";
 import type { ConfigItem } from "@/types/config";
 import type { CurrencyOption, CurrencyRegion } from "@/types/subscription";
-import { DEFAULT_LOCALE, localizedLabel, type Locale } from "@/i18n/locales";
+import { DEFAULT_LOCALE, SUPPORTED_LOCALES, localizedLabel, type Locale } from "@/i18n/locales";
 import { translate } from "@/i18n/messages";
 
 /** 可搜索 Select/Command 组件使用的通用选项结构。 */
@@ -188,21 +188,14 @@ function uniq(values: readonly (string | undefined | null)[]): string[] {
 export function createCurrencyKeywords(
   currency: Pick<CurrencyOption, "value" | "labels" | "region">,
 ): string[] {
-  const zhLabel = localizedLabel(currency.labels, "zh-CN");
-  const enLabel = localizedLabel(currency.labels, "en-US");
-  const zhIdentity = getIntlCurrencyIdentityLabel(currency.value, "zh-CN");
-  const enIdentity = getIntlCurrencyIdentityLabel(currency.value, "en-US");
   return uniq([
     currency.value,
-    currency.value.toLowerCase(),
-    zhLabel,
-    enLabel,
-    zhIdentity.label,
-    enIdentity.label,
-    zhIdentity.symbol,
-    enIdentity.symbol,
-    zhIdentity.name,
-    enIdentity.name,
+    localizedLabel(currency.labels, "zh-CN"),
+    localizedLabel(currency.labels, "en-US"),
+    ...SUPPORTED_LOCALES.flatMap((locale) => {
+      const { label, symbol, name } = getIntlCurrencyIdentityLabel(currency.value, locale);
+      return [label, symbol, name];
+    }),
     ...CURRENCY_REGION_KEYWORDS[currency.region],
   ]);
 }

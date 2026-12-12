@@ -34,8 +34,10 @@ import { checkCloudflareD1DeployContract } from "./check-cloudflare-d1-deploy-co
 import { checkCloudflareMigrationSafety } from "./check-cloudflare-migration-safety.mjs";
 import { checkCustomHeadHTMLDeployContract } from "./check-custom-head-html-deploy-contract.mjs";
 import { checkDockerBuildContract } from "./check-docker-build-contract.mjs";
+import { checkDockerProxyContract } from "./check-docker-proxy-contract.mjs";
 import { checkSyncRenewletUpstream } from "./check-deploy-sync-upstream.mjs";
 import { checkWorkflowContracts } from "./check-workflow-contracts.mjs";
+import { checkTypeScriptProjects } from "./check-typescript-projects.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const deployScript = join(repoRoot, "deploy/docker-deploy.sh");
@@ -322,43 +324,8 @@ function checkDockerSelfUpdateLayout() {
   }
 }
 
-function checkDockerProxyEnv() {
-  const proxyEnvNames = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"];
-  const docsAndEnvFiles = [
-    ".env.example",
-    "deploy/env.example",
-    "README.md",
-    "README.zh-CN.md",
-  ];
-  const composeFiles = [
-    "docker-compose.yml",
-    "docker-compose.ghcr.yml",
-    "deploy/docker-compose.yml",
-  ];
-
-  // Docker/Go 代理依赖大小写标准 env；文档、env 示例或 compose 漏任一处都会让用户配置静默失效。
-  // Issue #42 只承诺 ProxyFromEnvironment 语义，ALL_PROXY 需要另行设计优先级与 NO_PROXY 行为。
-  for (const relativePath of docsAndEnvFiles) {
-    const content = readFileSync(join(repoRoot, relativePath), "utf8");
-    for (const envName of proxyEnvNames) {
-      if (!content.includes(envName)) {
-        throw new Error(`${relativePath} must document Docker upstream proxy env ${envName}.`);
-      }
-    }
-  }
-
-  for (const relativePath of composeFiles) {
-    const content = readFileSync(join(repoRoot, relativePath), "utf8");
-    for (const envName of proxyEnvNames) {
-      const snippet = `${envName}: \${${envName}:-}`;
-      if (!content.includes(snippet)) {
-        throw new Error(`${relativePath} must pass through Docker upstream proxy env ${envName}.`);
-      }
-    }
-  }
-}
-
 function checkCloudflareDeployMigrationScript() {
+  checkTypeScriptProjects(repoRoot);
   const packageJson = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
   const workerPackageJson = JSON.parse(readFileSync(join(repoRoot, "apps/worker/package.json"), "utf8"));
   const deployScript = packageJson.scripts?.deploy;
@@ -387,7 +354,7 @@ function checkCloudflareDeployMigrationScript() {
   if (buildCloudflareScript !== "VITE_RENEWLET_RUNTIME=cloudflare pnpm --filter @renewlet/client build && pnpm --filter @renewlet/cloudflare build") {
     throw new Error("package.json build:cloudflare must build both production Static Assets and the Worker bundle without local HTTP header rewrites.");
   }
-  if (workerPackageJson.scripts?.build !== "wrangler deploy --dry-run --config ../../wrangler.jsonc --outdir dist") {
+  if (workerPackageJson.scripts?.build !== "pnpm typecheck && wrangler deploy --dry-run --config ../../wrangler.jsonc --outdir dist") {
     throw new Error("apps/worker build must produce a real Wrangler dry-run bundle from the root deployment config.");
   }
   if (checkDeployScript !== "node scripts/check-deploy-config.mjs && pnpm test:scripts") {
@@ -402,16 +369,17 @@ function checkCloudflareDeployMigrationScript() {
   if (routeParityScript !== "tsx scripts/check-product-route-parity.ts") {
     throw new Error("package.json check:route-parity must compare the Go and Worker runtime registries.");
   }
-  if (!buildAllScript?.includes("pnpm build:client") || !buildAllScript.includes("pnpm --filter @renewlet/cloudflare build") || !buildAllScript.includes("pnpm build:server") || !buildAllScript.includes("pnpm build:website")) {
-    throw new Error("package.json build:all must build client, Worker bundle, Go server, and website after shared/Worker typechecks.");
+  // 两种前端共用dist；必须先同步并嵌入Docker产物，再生成Cloudflare绑定对应的静态资源。
+  if (buildAllScript !== "pnpm typecheck:all && pnpm build:docker && pnpm build:cloudflare && pnpm build:website") {
+    throw new Error("package.json build:all must typecheck and build Docker with synchronized assets, Cloudflare, then website.");
   }
   if (typecheckScript !== "pnpm typecheck:all") {
     throw new Error("package.json typecheck must use the complete monorepo type gate.");
   }
-  if (typecheckScriptsScript !== "tsc --noEmit --project tsconfig.json") {
+  if (typecheckScriptsScript !== "tsc --noEmit --project tsconfig.scripts.json") {
     throw new Error("package.json typecheck:scripts must compile every root TypeScript operations script.");
   }
-  if (!typecheckAllScript?.includes("pnpm typecheck:scripts") || !typecheckAllScript.includes("pnpm --filter @renewlet/server typecheck")) {
+  if (typecheckAllScript !== "tsc --build --stopBuildOnErrors && pnpm --filter @renewlet/server typecheck") {
     throw new Error("package.json typecheck:all must include root scripts and Go vet through the Docker server workspace.");
   }
   if (!checkCloudflareScript?.includes("pnpm typecheck:scripts")) {
@@ -715,7 +683,7 @@ checkGoToolchainConsistency();
 checkDockerSelfUpdateLayout();
 checkDockerBuildContract(repoRoot);
 checkCustomHeadHTMLDeployContract(repoRoot);
-checkDockerProxyEnv();
+checkDockerProxyContract(repoRoot);
 checkCloudflareDeployMigrationScript();
 checkCloudflareMigrationSafety(repoRoot);
 checkCloudflareDevRunner(repoRoot);

@@ -10,17 +10,20 @@ import {
   publicStatusPageUpdateRequestSchema,
   publicStatusPayloadSchema,
 } from "@renewlet/shared/schemas/public-status";
-import { customConfigSchema, type ApiCustomConfig } from "@renewlet/shared/schemas/custom-config";
+import { customConfigSchema } from "@renewlet/shared/schemas/custom-config";
 import type { ApiSubscription } from "@renewlet/shared/schemas/subscriptions";
-import { getCustomConfig, getSettings, intToBool, newId, nowIso, SUBSCRIPTION_COLUMNS, toApiSubscription } from "./db";
+import { isOneTimeBuyout, isOneTimeFixedTerm } from "@renewlet/shared/subscription-billing";
+import { getCustomConfig, getSettings, intToBool, newId, nowIso, toApiSubscription } from "./db";
 import { randomToken } from "./crypto";
 import { requireAuth } from "./auth";
 import { HttpError, ok, readJson, requestLocale, successJson } from "./http";
 import { serverText, type AppLocale } from "./server-i18n";
+import { localizedConfigLabel } from "./custom-config-labels";
 import { calendarFeedBuiltInCategoryLabelKey } from "./calendar-feed-built-in-labels";
 import { getExchangeRatePublicBasis } from "./exchange-rate-snapshots";
 import { requestOrigin } from "./request-origin";
 import type { AssetRow, Env, PublicStatusPageRow, SubscriptionRow } from "./types";
+import { publicStatusSubscriptionQueryPlan } from "./subscription-list-filters";
 
 const PUBLIC_STATUS_LIMIT = 500;
 const publicStatusTokenPattern = /^[A-Za-z0-9_-]{43}$/;
@@ -63,10 +66,12 @@ export async function updatePublicStatusPage(request: Request, env: Env): Promis
   const row: PublicStatusPageRow = {
     ...existing,
     show_prices: body.showPrices ? 1 : 0,
+    hide_expired: body.hideExpired ? 1 : 0,
+    hide_lifetime: body.hideLifetime ? 1 : 0,
     updated_at: timestamp,
   };
-  await env.DB.prepare("UPDATE public_status_pages SET show_prices = ?, updated_at = ? WHERE user_id = ?")
-    .bind(row.show_prices, timestamp, auth.user.id)
+  await env.DB.prepare("UPDATE public_status_pages SET show_prices = ?, hide_expired = ?, hide_lifetime = ?, updated_at = ? WHERE user_id = ?")
+    .bind(row.show_prices, row.hide_expired, row.hide_lifetime, timestamp, auth.user.id)
     .run();
   return successJson(publicStatusPagePayloadSchema.parse({ publicStatusPage: publicStatusPageStatus(row, request) }));
 }
@@ -85,8 +90,9 @@ export async function readPublicStatus(request: Request, env: Env, token: string
   const settings = await getSettings(env, page.user_id);
   // 公开状态页属于访客界面；分类标签跟随本次请求，不继承页面 owner 的账号内容语言。
   const resolver = await newPublicStatusCategoryResolver(env, page.user_id, locale);
-  const { rows, truncated } = await listPublicStatusSubscriptions(env, page.user_id);
-  const today = todayDateOnly(settings.timezone);
+  const now = new Date();
+  const today = todayDateOnly(settings.timezone, now);
+  const { rows, truncated } = await listPublicStatusSubscriptions(env, page, today);
   const showPrices = intToBool(page.show_prices);
   const response = publicStatusPayloadSchema.parse({
     page: {
@@ -94,7 +100,9 @@ export async function readPublicStatus(request: Request, env: Env, token: string
       showPrices,
       ...(showPrices ? { currency: effectivePublicStatusCurrency(settings) } : {}),
       ...(showPrices ? { exchangeRateBasis: await getExchangeRatePublicBasis(env, page.user_id) } : {}),
-      generatedAt: nowIso(),
+      // asOf 是 owner 账号时区下的 date-only；匿名前端不得从 UTC generatedAt 猜测业务日期。
+      asOf: today,
+      generatedAt: now.toISOString(),
       truncated,
     },
     subscriptions: rows.map((row) => publicStatusSubscription(row, request, page, resolver, today)),
@@ -139,19 +147,21 @@ async function ensurePublicStatusPage(env: Env, userId: string): Promise<PublicS
     user_id: userId,
     token: randomToken(),
     show_prices: 0,
+    hide_expired: 0,
+    hide_lifetime: 0,
     created_at: timestamp,
     updated_at: timestamp,
   };
   await env.DB.prepare(`
-    INSERT INTO public_status_pages (id, user_id, token, show_prices, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).bind(row.id, row.user_id, row.token, row.show_prices, row.created_at, row.updated_at).run();
+    INSERT INTO public_status_pages (id, user_id, token, show_prices, hide_expired, hide_lifetime, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).bind(row.id, row.user_id, row.token, row.show_prices, row.hide_expired, row.hide_lifetime, row.created_at, row.updated_at).run();
   return row;
 }
 
 async function getPublicStatusPage(env: Env, userId: string): Promise<PublicStatusPageRow | null> {
   return await env.DB.prepare(`
-    SELECT id, user_id, token, show_prices, created_at, updated_at
+    SELECT id, user_id, token, show_prices, hide_expired, hide_lifetime, created_at, updated_at
     FROM public_status_pages
     WHERE user_id = ?
     LIMIT 1
@@ -162,22 +172,20 @@ async function getPublicStatusPageByToken(env: Env, token: string): Promise<Publ
   if (!publicStatusTokenPattern.test(token)) return null;
   // 公开 API 不区分无效、撤销和猜测 token；调用方统一走 404，避免 token 探测信号。
   return await env.DB.prepare(`
-    SELECT id, user_id, token, show_prices, created_at, updated_at
+    SELECT id, user_id, token, show_prices, hide_expired, hide_lifetime, created_at, updated_at
     FROM public_status_pages
     WHERE token = ?
     LIMIT 1
   `).bind(token).first<PublicStatusPageRow>();
 }
 
-async function listPublicStatusSubscriptions(env: Env, userId: string): Promise<{ rows: SubscriptionRow[]; truncated: boolean }> {
-  // 公开页顺序跟订阅列表默认口径一致；created/id 只参与内部排序，不能进入公开 allowlist。
-  const result = await env.DB.prepare(`
-    SELECT ${SUBSCRIPTION_COLUMNS}
-    FROM subscriptions
-    WHERE user_id = ? AND public_hidden = 0
-    ORDER BY pinned DESC, created_at DESC, id DESC
-    LIMIT ?
-  `).bind(userId, PUBLIC_STATUS_LIMIT + 1).all<SubscriptionRow>();
+async function listPublicStatusSubscriptions(env: Env, page: PublicStatusPageRow, today: string): Promise<{ rows: SubscriptionRow[]; truncated: boolean }> {
+  // 公开页复用私有默认集合顺序，但响应仍只经过公开 allowlist 投影。
+  const plan = publicStatusSubscriptionQueryPlan(page.user_id, today, PUBLIC_STATUS_LIMIT + 1, {
+    hideExpired: intToBool(page.hide_expired),
+    hideLifetime: intToBool(page.hide_lifetime),
+  });
+  const result = await env.DB.prepare(plan.sql).bind(...plan.params).all<SubscriptionRow>();
   const rows = result.results.slice(0, PUBLIC_STATUS_LIMIT);
   return { rows, truncated: result.results.length > PUBLIC_STATUS_LIMIT };
 }
@@ -197,7 +205,9 @@ function publicStatusSubscription(
     category: resolver.category(subscription.category),
     status: publicStatusEffectiveStatus(subscription, today),
     startDate: subscription.startDate,
-    nextBillingDate: subscription.nextBillingDate,
+    nextBillingDate: isOneTimeBuyout(subscription)
+      ? null
+      : subscription.nextBillingDate,
     updatedAt: subscription.updatedAt ?? nowIso(),
     ...priceFields,
   };
@@ -211,7 +221,7 @@ function publicStatusPriceProjection(subscription: ReturnType<typeof toApiSubscr
     billingCycle: subscription.billingCycle,
     ...(subscription.customDays ? { customDays: subscription.customDays } : {}),
     ...(subscription.customCycleUnit ? { customCycleUnit: subscription.customCycleUnit } : {}),
-    ...(subscription.oneTimeTermCount && subscription.oneTimeTermUnit ? {
+    ...(isOneTimeFixedTerm(subscription) && subscription.oneTimeTermUnit ? {
       oneTimeTermCount: subscription.oneTimeTermCount,
       oneTimeTermUnit: subscription.oneTimeTermUnit,
     } : {}),
@@ -227,7 +237,7 @@ function effectivePublicStatusCurrency(settings: Awaited<ReturnType<typeof getSe
 
 function publicStatusEffectiveStatus(subscription: ApiSubscription, today: string): ApiSubscription["status"] {
   if (subscription.status === "expired") return "expired";
-  if (subscription.billingCycle === "one-time" && !subscription.oneTimeTermCount) return subscription.status;
+  if (isOneTimeBuyout(subscription)) return subscription.status;
   // 公开页是状态面板，沿用站内“有效状态”口径；兼容旧 active/trial 过期数据但不回写 D1。
   if ((subscription.status === "active" || subscription.status === "trial") && subscription.nextBillingDate < today) {
     return "expired";
@@ -235,14 +245,14 @@ function publicStatusEffectiveStatus(subscription: ApiSubscription, today: strin
   return subscription.status;
 }
 
-function todayDateOnly(timezone: string): string {
+function todayDateOnly(timezone: string, now: Date): string {
   try {
     const parts = new Intl.DateTimeFormat("en-US", {
       timeZone: timezone,
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
-    }).formatToParts(new Date());
+    }).formatToParts(now);
     const value = (type: string) => parts.find((part) => part.type === type)?.value;
     const year = value("year");
     const month = value("month");
@@ -251,7 +261,7 @@ function todayDateOnly(timezone: string): string {
   } catch {
     // 用户设置中的时区坏值只影响公开页状态投影；回落 UTC，避免公开 API 因单个设置值不可用而整体 500。
   }
-  return new Date().toISOString().slice(0, 10);
+  return now.toISOString().slice(0, 10);
 }
 
 function publicStatusLogoUrl(request: Request, token: string, logo: string): string {
@@ -282,7 +292,7 @@ async function newPublicStatusCategoryResolver(env: Env, userId: string, locale:
       if (custom) {
         return {
           value,
-          label: localizedConfigLabel(custom.labels, locale, value),
+          label: localizedConfigLabel(custom.labels, locale, calendarFeedBuiltInCategoryLabelKey(custom.value)) || value,
           ...(custom.color ? { color: custom.color } : {}),
         };
       }
@@ -292,18 +302,15 @@ async function newPublicStatusCategoryResolver(env: Env, userId: string, locale:
   };
 }
 
-function localizedConfigLabel(labels: ApiCustomConfig["categories"][number]["labels"], locale: AppLocale, fallback: string): string {
-  if (locale === "en-US") return labels["en-US"] || labels["zh-CN"] || fallback;
-  return labels["zh-CN"] || labels["en-US"] || fallback;
-}
-
 function publicStatusPageStatus(row: PublicStatusPageRow | null, request: Request) {
-  if (!row) return { enabled: false, showPrices: false };
+  if (!row) return { enabled: false, showPrices: false, hideExpired: false, hideLifetime: false };
   return {
     enabled: true,
     createdAt: row.created_at,
     pageUrl: publicStatusPageUrl(request, row.token),
     showPrices: intToBool(row.show_prices),
+    hideExpired: intToBool(row.hide_expired),
+    hideLifetime: intToBool(row.hide_lifetime),
     updatedAt: row.updated_at,
   };
 }

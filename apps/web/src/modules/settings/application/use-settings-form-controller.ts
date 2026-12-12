@@ -25,8 +25,8 @@ import { useCustomConfigActions, useCustomConfigState } from "@/contexts/CustomC
 import { useReportExchangeRates } from "@/hooks/use-report-exchange-rates";
 import { useSettingsEnvelope, useUpdateSettings } from "@/hooks/use-settings";
 import { useSubscriptionFacets } from "@/hooks/use-subscriptions";
-import { usePasswordResetAvailability } from "@/hooks/use-password-reset-availability";
-import { useSetupStatus } from "@/hooks/use-setup-status";
+
+import { useAppStatus } from "@/hooks/use-app-status";
 import { toast } from "@/components/ui/sonner";
 import { getDisplayErrorMessage } from "@/lib/display-error";
 import type { RawErrorResponseDetails } from "@/lib/raw-error-response";
@@ -53,6 +53,7 @@ import {
   areJsonSnapshotsEqual,
   createDraftSettingsFromRemote,
   createSavedSettingsBaseline,
+  getEmailCopyErrors,
   EXTERNAL_INTEGRATION_SETTING_KEYS,
   getExchangeRateProviderSaveErrorMessage,
 } from "./settings-form-controller-utils";
@@ -68,6 +69,7 @@ import { EMPTY_SETTINGS_SECRET_STATUS } from "@/services/settings-service";
 import { useSettingsSecretDrafts } from "./use-settings-secret-drafts";
 import type { SettingsFormController } from "./settings-form-controller-types";
 import { toSettingsReadState } from "./settings-read-state";
+import { useRouteReady } from "@/components/route-progress";
 export type { SettingsFormController } from "./settings-form-controller-types";
 
 /**
@@ -88,8 +90,10 @@ export function useSettingsFormController(): SettingsFormController {
   const accountIdentity = useAccountIdentity();
   const accountEmail = accountIdentity.email;
   const canManageUsers = accountIdentity.role === "admin" && !accountIdentity.banned;
-  const { data: remoteEnvelope } = useSettingsEnvelope();
+  const { data: remoteEnvelope, isPending: settingsPending } = useSettingsEnvelope();
   const remoteSettings = remoteEnvelope?.settings;
+  // settings 请求结束后还要等首份草稿提交，不能把默认设置的过渡帧当作页面就绪。
+  useRouteReady(settingsPending || Boolean(remoteSettings && savedSettings === DEFAULT_SETTINGS));
   const secretStatus = remoteEnvelope?.secretStatus ?? EMPTY_SETTINGS_SECRET_STATUS;
   const subscriptionFacetsQuery = useSubscriptionFacets();
   const subscriptionFacets = toSettingsReadState(subscriptionFacetsQuery);
@@ -101,6 +105,7 @@ export function useSettingsFormController(): SettingsFormController {
     rates,
     activeProvider: activeRateProvider,
     loading: ratesLoading,
+    isRefreshing: ratesRefreshing,
     lastUpdated,
     refresh: refreshRates,
     error: ratesError,
@@ -109,14 +114,19 @@ export function useSettingsFormController(): SettingsFormController {
     reportBasisStatus,
     getCurrencySymbol,
   } = useReportExchangeRates(savedSettings.exchangeRateProvider);
+  const ratesRefreshPending = ratesLoading || ratesRefreshing;
   const { t, commitLocalePreference, syncRemoteLocalePreference } = useI18n();
-  const appStatus = useSetupStatus();
-  const externalIntegrationsDisabled = appStatus.isLoading || appStatus.demoMode;
+  const emailCopyErrors = getEmailCopyErrors(settings);
+  const emailCopyInvalid = emailCopyErrors !== null;
+  const appStatus = useAppStatus();
+  const appStatusReady = appStatus.status === "ready";
+  const appStatusDemoMode = appStatusReady && appStatus.data?.demoMode === true;
+  const externalIntegrationsDisabled = !appStatusReady || appStatusDemoMode;
   // demo 模式同时禁用外部集成和账号安全写操作；这里拆成两个语义，避免后续把密码/MFA/Passkey 误归到外部集成策略里。
-  const sensitiveAccountActionsDisabled = appStatus.isLoading || appStatus.demoMode;
-  const sensitiveAccountActionsDemoDisabled = appStatus.demoMode;
+  const sensitiveAccountActionsDisabled = !appStatusReady || appStatusDemoMode;
+  const sensitiveAccountActionsDemoDisabled = appStatusDemoMode;
   const password = usePasswordChange();
-  const passwordResetEnabled = usePasswordResetAvailability();
+  const passwordResetEnabled = appStatus.data?.passwordReset === true;
   const {
     drafts: secretDrafts,
     cleared: clearedSecrets,
@@ -136,13 +146,11 @@ export function useSettingsFormController(): SettingsFormController {
   const canRefreshBuiltInIconIndex = accountIdentity.role === "admin";
   const builtInIconIndex = useSettingsBuiltInIconIndexController(canRefreshBuiltInIconIndex);
   const authSecurity = useAuthSecuritySettingsController(canManageUsers, sensitiveAccountActionsDisabled);
-  const refetchNotificationHistory = useCallback(async () => {
-    await Promise.all([
-      notificationHistory.overview.retry(),
-      notificationHistory.history.retry(),
-    ]);
-  }, [notificationHistory.history, notificationHistory.overview]);
-  const hasInitializedFromRemoteRef = useRef(false);
+  const refetchNotificationHistoryList = useCallback(async () => {
+    // overview 由 useUpdateSettings 成功后的统一失效负责；这里仅刷新历史分页，避免同一次保存重复请求概览。
+    await notificationHistory.history.retry();
+  }, [notificationHistory.history]);
+  const persistedSettingsRef = useRef<AppSettings | null>(null);
   const hasResolvedDefaultRecipientEmailRef = useRef(false);
   const settingsDirtyRef = useRef(false);
   const customConfigDirtyRef = useRef(false);
@@ -196,17 +204,9 @@ export function useSettingsFormController(): SettingsFormController {
     );
     const nextSavedSettings = createSavedSettingsBaseline(remoteSettings, nextDraft);
     const hasResolvedRecipientEmail = Boolean(nextDraft.recipientEmail.trim());
-    if (!hasInitializedFromRemoteRef.current) {
-      setSavedSettings(nextSavedSettings);
-      setSettings(nextDraft);
-      setMonthlyBudgetInput(String(nextDraft.monthlyBudget));
-      if (hasResolvedRecipientEmail) hasResolvedDefaultRecipientEmailRef.current = true;
-      hasInitializedFromRemoteRef.current = true;
-      return;
-    }
-
-    // 只有本地草稿未脏时才用远端刷新覆盖，避免 React Query 背景刷新吞掉用户未保存编辑。
-    if (!settingsDirtyRef.current) {
+    // 写入基线与草稿同时换代，保存时才能区分用户编辑、自动补全的收件人和其他页面在此期间更新的字段。
+    if (!persistedSettingsRef.current || !settingsDirtyRef.current) {
+      persistedSettingsRef.current = remoteSettings;
       setSavedSettings(nextSavedSettings);
       setSettings(nextDraft);
       setMonthlyBudgetInput(String(nextDraft.monthlyBudget));
@@ -300,8 +300,10 @@ export function useSettingsFormController(): SettingsFormController {
   }, []);
 
   const handleRefreshRates = useCallback(async () => {
-    await refreshRates(savedSettings.exchangeRateProvider);
-    toast.success(t("settings.ratesUpdated"));
+    const result = await refreshRates(savedSettings.exchangeRateProvider);
+    if (result.status === "succeeded") {
+      toast.success(t("exchangeRates.updated"));
+    }
   }, [refreshRates, savedSettings.exchangeRateProvider, t]);
 
   const handleUpdateCurrencies = useCallback(
@@ -348,7 +350,7 @@ export function useSettingsFormController(): SettingsFormController {
 
   // 保存失败使用完整远端基线驱动预览回滚，因此回调必须依赖整个 savedSettings 快照，不能按当前字段手工拆分。
   const handleSaveChanges = useCallback(async () => {
-    if (isSavingSettings || !hasUnsavedChanges) return;
+    if (isSavingSettings || !hasUnsavedChanges || emailCopyInvalid) return;
     if (monthlyBudgetError) {
       toast.error(t("settings.saveFailed"), { description: monthlyBudgetError });
       return;
@@ -366,7 +368,7 @@ export function useSettingsFormController(): SettingsFormController {
     try {
       const secretUpdates = buildSecretUpdates();
       const settingsPromise = shouldSaveSettings
-        ? updateSettings.mutateAsync({ patch: settings, secretUpdates })
+        ? updateSettings.mutateAsync({ baseline: persistedSettingsRef.current ?? savedSettings, patch: settings, secretUpdates })
         : Promise.resolve(null);
       const customConfigPromise: Promise<CustomConfig | null> = shouldSaveCustomConfig
         ? saveConfig(customConfig)
@@ -383,22 +385,19 @@ export function useSettingsFormController(): SettingsFormController {
 
       if (settingsResult.status === "fulfilled" && settingsResult.value) {
         const saved = settingsResult.value.settings;
+        persistedSettingsRef.current = saved;
         setSavedSettings(saved);
         setSettings(saved);
         resetSecretDrafts();
         setMonthlyBudgetInput(String(saved.monthlyBudget));
         setMonthlyBudgetError(null);
         syncSavedPreviewState(saved, { syncAppearance: appearanceChanged, rememberLocalePreference: localeChanged });
-        void refetchNotificationHistory();
+        void refetchNotificationHistoryList();
         // Bot 命令安装状态读取的是已保存凭据；保存 token/chat 后要主动刷新，不能等低频 query 自然过期。
         void refetchTelegramBotCommands();
         if (providerChanged) {
-          try {
-            // 汇率刷新必须使用服务端已接受的 provider；草稿值可能因后端旧版本或保存失败没有真正生效。
-            await refreshRates(saved.exchangeRateProvider);
-          } catch (e) {
-            console.warn("Failed to refresh exchange rates after saving settings:", e);
-          }
+          // 汇率刷新必须使用服务端已接受的 provider；草稿值可能因后端旧版本或保存失败没有真正生效。
+          void refreshRates(saved.exchangeRateProvider);
         }
       } else if (settingsResult.status === "rejected") {
         failedScopes.push(t("settings.appSettingsScope"));
@@ -443,10 +442,11 @@ export function useSettingsFormController(): SettingsFormController {
   }, [
     customConfig,
     customConfigDirty,
+    emailCopyInvalid,
     hasUnsavedChanges,
     isSavingSettings,
     monthlyBudgetError,
-    refetchNotificationHistory,
+    refetchNotificationHistoryList,
     refreshRates,
     saveConfig,
     savedSettings,
@@ -530,14 +530,16 @@ export function useSettingsFormController(): SettingsFormController {
 
   const handleTestConnection = useCallback(
     (channel: NotificationChannel) => {
-      if (externalIntegrationsDisabled) return;
+      if (externalIntegrationsDisabled || (channel === "email" && emailCopyInvalid)) return;
       return notificationTest.testConnection(channel);
     },
-    [externalIntegrationsDisabled, notificationTest],
+    [externalIntegrationsDisabled, emailCopyInvalid, notificationTest],
   );
 
   return {
     settings: settingsWithDrafts,
+    savedLocalePreference: savedSettings.localePreference,
+    emailCopyErrors,
     secretStatus,
     clearSecret,
     effectiveThemeMode,
@@ -549,7 +551,7 @@ export function useSettingsFormController(): SettingsFormController {
     categoryUsageCount,
     rates,
     activeRateProvider,
-    ratesLoading,
+    ratesRefreshPending,
     lastUpdated,
     ratesError,
     ratesErrorDetails,
@@ -588,9 +590,14 @@ export function useSettingsFormController(): SettingsFormController {
     telegramBotCommands,
     authSecurity,
     password,
+    oidcEnabled: appStatus.data?.oidc,
     passwordResetEnabled,
     externalIntegrationsDisabled,
     sensitiveAccountActionsDisabled,
     sensitiveAccountActionsDemoDisabled,
+    appStatusHasError: appStatus.status === "error",
+    appStatusHasData: appStatus.data !== null,
+    appStatusIsRefreshing: appStatus.isRefreshing,
+    retryAppStatus: appStatus.retry,
   };
 }

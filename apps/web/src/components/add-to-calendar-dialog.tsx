@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { buildRenewalCalendarEvent, type RenewalCalendarEvent } from "@renewlet/shared/calendar-events";
-import { google, office365, outlook, yahoo, type CalendarEvent } from "calendar-link";
+import type { CalendarEvent } from "calendar-link";
+import { createLazyDialogResource, useLazyDialogSession } from "@/hooks/use-lazy-dialog-session";
 import {
   CalendarDays,
   CalendarPlus,
@@ -62,6 +63,10 @@ import {
   type SubscriptionCollectionItem,
 } from "@/types/subscription";
 
+const providerResource = createLazyDialogResource(() =>
+  import("calendar-link").then(({ google, outlook, office365, yahoo }) => ({ google, outlook, office365, yahoo })),
+);
+
 interface AddToCalendarDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -95,6 +100,7 @@ export function AddToCalendarDialog({
 }: AddToCalendarDialogProps) {
   const isMobile = useMediaQuery("(max-width: 639px)");
   const { t } = useI18n();
+  const desktopTitleRef = useRef<HTMLHeadingElement>(null);
   if (!subscription && !loading) return null;
 
   const titleSubscription = subscription ?? loadingPreview;
@@ -129,9 +135,9 @@ export function AddToCalendarDialog({
             descriptionMode={titleSubscription ? "visible" : "sr-only"}
             closeLabel={t("common.close")}
             icon={<CalendarPlus className="h-5 w-5 shrink-0 text-primary" />}
-            className="max-h-[calc(var(--app-viewport-height)-1rem)]"
-            headerClassName="border-b border-border pb-4"
-            bodyClassName="min-h-0 flex-1 overflow-y-auto px-5 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))]"
+            className="h-[calc(var(--app-viewport-height)-1rem)]"
+            headerClassName="shrink-0 border-b border-border pb-4"
+            bodyClassName={null}
             aria-busy={loading ? true : undefined}
           >
             {content}
@@ -144,11 +150,18 @@ export function AddToCalendarDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className="overflow-hidden border-border bg-card p-0 sm:max-w-md"
+        layout="frame"
+        closeLabel={t("common.close")}
+        className="h5-dialog-frame gap-0 overflow-hidden border-border bg-card p-0 sm:max-w-md"
         aria-busy={loading ? true : undefined}
+        onOpenAutoFocus={(event) => {
+          // 静态标题先接收初始焦点，避免弹窗打开即把键盘用户带到会产生外部副作用的首个日历操作。
+          event.preventDefault();
+          desktopTitleRef.current?.focus();
+        }}
       >
-        <DialogHeader className="border-b border-border px-5 py-4 pr-12 text-left">
-          <DialogTitle className="flex items-center gap-2 text-base leading-6">
+        <DialogHeader className="shrink-0 border-b border-border px-5 py-4 pr-12 text-left">
+          <DialogTitle ref={desktopTitleRef} tabIndex={-1} className="flex items-center gap-2 text-base leading-6">
             <CalendarPlus className="mt-0.5 h-5 w-5 shrink-0 text-primary" />
             <span className="min-w-0 wrap-break-word">{title}</span>
           </DialogTitle>
@@ -156,9 +169,7 @@ export function AddToCalendarDialog({
             {description}
           </DialogDescription>
         </DialogHeader>
-        <div className="px-5 py-4">
-          {content}
-        </div>
+        {content}
       </DialogContent>
     </Dialog>
   );
@@ -175,6 +186,8 @@ function SubscriptionCalendarDialogContent({
   const { t, locale, label, formatCurrency, formatDateOnly } = useI18n();
   const { config } = useCustomConfigState();
   const { data: settings } = useSettings();
+  const [providerSession, setProviderSession] = useState(providerResource);
+  const { value: providers, error: providerError } = useLazyDialogSession(open, providerSession);
   const subscriptionId = subscription?.id ?? "";
   const feedTarget = useMemo<CalendarFeedTarget>(
     () => ({ scope: "subscription", subscriptionId }),
@@ -266,26 +279,28 @@ function SubscriptionCalendarDialogContent({
   ]);
 
   const links = useMemo<CalendarProviderLink[]>(() => {
-    if (!calendarEvent) return [];
+    if (!calendarEvent || !providers) return [];
     return [
-      { href: google(calendarEvent), label: t("subscription.addToCalendarGoogle") },
-      { href: outlook(calendarEvent), label: t("subscription.addToCalendarOutlook") },
-      { href: office365(calendarEvent), label: t("subscription.addToCalendarOffice365") },
-      { href: yahoo(calendarEvent), label: t("subscription.addToCalendarYahoo") },
+      { href: providers.google(calendarEvent), label: t("subscription.addToCalendarGoogle") },
+      { href: providers.outlook(calendarEvent), label: t("subscription.addToCalendarOutlook") },
+      { href: providers.office365(calendarEvent), label: t("subscription.addToCalendarOffice365") },
+      { href: providers.yahoo(calendarEvent), label: t("subscription.addToCalendarYahoo") },
     ];
   }, [
     calendarEvent,
+    providers,
     t,
   ]);
 
   const androidSystemCalendarHref = useMemo(() => {
-    if (!subscription || !renewalEvent) return undefined;
+    // Android 的备用地址来自 Google Calendar；链接模块就绪后才暴露可跳转的 intent，ICS 与订阅源独立可用。
+    if (!subscription || !renewalEvent || !links[0]) return undefined;
     return buildAndroidCalendarIntentUrl({
       title: subscription.name,
       description: renewalEvent.description,
       startDate: subscription.nextBillingDate,
       endDate: addDateOnly(subscription.nextBillingDate, { days: 1 }),
-      fallbackUrl: links[0]?.href,
+      fallbackUrl: links[0].href,
     });
   }, [links, renewalEvent, subscription]);
 
@@ -515,7 +530,7 @@ function SubscriptionCalendarDialogContent({
               pending={deleteSubscriptionFeed.isPending}
               disabled={isSystemCalendarActionPending || isFeedMutationPending}
               onConfirm={handleRevoke}
-              restoreFocusRef={generateFeedButtonRef}
+              replacementFocusRef={generateFeedButtonRef}
               destructive
             />
           </div>
@@ -578,7 +593,11 @@ function SubscriptionCalendarDialogContent({
           {t("subscription.addToCalendarOnlineServices")}
         </p>
       ),
-      providers: (
+      providers: providerError ? (
+        <Button type="button" variant="ghost" onClick={() => setProviderSession({ ...providerResource })}>
+          {t("system.retry")}
+        </Button>
+      ) : !providers ? createSubscriptionCalendarLoadingSlots(loadingLabel).providers : (
         <>
           {links.map((link) => (
             <a
@@ -618,7 +637,7 @@ function CalendarFeedConfirmAction({
   loadingLabel,
   destructive = false,
   onConfirm,
-  restoreFocusRef,
+  replacementFocusRef,
   pending,
   disabled,
 }: {
@@ -630,7 +649,7 @@ function CalendarFeedConfirmAction({
   loadingLabel: string;
   destructive?: boolean;
   onConfirm: () => Promise<boolean>;
-  restoreFocusRef?: RefObject<HTMLButtonElement | null>;
+  replacementFocusRef?: RefObject<HTMLButtonElement | null>;
   pending: boolean;
   disabled: boolean;
 }) {
@@ -657,10 +676,12 @@ function CalendarFeedConfirmAction({
         </Button>
       </AlertDialogTrigger>
       <AlertDialogContent
-        onCloseAutoFocus={restoreFocusRef ? (event) => {
-          // 撤销会卸载原触发按钮，关闭确认框时必须把焦点交给同位置的“生成订阅链接”。
+        onCloseAutoFocus={replacementFocusRef ? (event) => {
+          const replacement = replacementFocusRef.current;
+          // 成功撤销会卸载原触发按钮；取消时替代项不存在，必须保留 Radix 的 Trigger 恢复路径。
+          if (!replacement) return;
           event.preventDefault();
-          restoreFocusRef.current?.focus();
+          replacement.focus();
         } : undefined}
       >
         <AlertDialogHeader>

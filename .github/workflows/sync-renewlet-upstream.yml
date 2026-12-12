@@ -2,6 +2,17 @@ name: Sync Renewlet Upstream
 
 on:
   workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Pinned upstream tag, commit SHA, or ref to sync (e.g. v0.3.40)"
+        required: true
+        default: "v0.3.40"
+        type: string
+      expected_sha:
+        description: "Optional full 40-char commit SHA that upstream_ref must resolve to"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -25,10 +36,38 @@ jobs:
 
       - name: Sync upstream tree
         shell: bash
+        env:
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
 
-          target_branch="${GITHUB_REF_NAME:-main}"
+          target_branch="${GITHUB_REF_NAME:-}"
+          if [ -z "${target_branch}" ]; then
+            echo "::error::Could not determine target branch from GITHUB_REF_NAME."
+            exit 1
+          fi
+          # 禁止直接在生产分支运行同步：先在审查分支同步并验证，再通过 PR 合并到 main。
+          if [ "${GITHUB_REF:-}" = "refs/heads/main" ] || [ "${target_branch}" = "main" ]; then
+            echo "::error title=Direct sync on main blocked::Do not run Sync Renewlet Upstream directly on production branch 'main'. Run it on a review branch (e.g. 'upstream-sync' or 'upgrade/renewlet-vX.Y.Z') and open a PR into main."
+            exit 1
+          fi
+
+          upstream_ref_input="$(printf '%s' "${UPSTREAM_REF:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          expected_sha_input="$(printf '%s' "${EXPECTED_SHA:-}" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          if [ -z "${upstream_ref_input}" ]; then
+            echo "::error::upstream_ref input must not be empty. Pin a release tag such as v0.3.40."
+            exit 1
+          fi
+          if [[ "${upstream_ref_input}" == -* ]] || [[ ! "${upstream_ref_input}" =~ ^[A-Za-z0-9._/@-]+$ ]]; then
+            echo "::error::Invalid upstream_ref: ${upstream_ref_input}"
+            exit 1
+          fi
+          if [ -n "${expected_sha_input}" ] && [[ ! "${expected_sha_input}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::expected_sha must be a 40-character hex commit SHA (got: ${expected_sha_input})."
+            exit 1
+          fi
+
           preserve_path="${RUNNER_TEMP}/renewlet-cloudflare-config.json"
           workflows_backup="${RUNNER_TEMP}/renewlet-workflows"
           workflows_present="${RUNNER_TEMP}/renewlet-workflows-present"
@@ -109,7 +148,13 @@ jobs:
           }
 
           const config = JSON.parse(stripJsoncComments(readFileSync("wrangler.jsonc", "utf8")));
+          if (typeof config.main !== "string" || config.main.trim().length === 0) {
+            throw new Error("wrangler.jsonc must contain a non-empty main entry.");
+          }
           const d1 = findBinding(config, "d1_databases", "DB");
+          if (typeof d1.database_id !== "string" || d1.database_id.trim().length === 0 || d1.database_id === "00000000-0000-0000-0000-000000000000") {
+            throw new Error("wrangler.jsonc DB database_id must not be empty or the upstream placeholder UUID.");
+          }
           const r2 = findBinding(config, "r2_buckets", "ASSETS_BUCKET");
           const queue = findQueueProducer(config, "MEDIA_ICON_INDEX_REFRESH_QUEUE");
           const queueConsumer = queue?.queue ? findQueueConsumer(config, queue.queue) : undefined;
@@ -117,6 +162,7 @@ jobs:
             process.env.PRESERVE_PATH,
             JSON.stringify({
               name: config.name,
+              main: config.main,
               database_name: d1.database_name,
               database_id: d1.database_id,
               bucket_name: r2.bucket_name,
@@ -128,9 +174,14 @@ jobs:
           NODE
 
           git remote add upstream https://github.com/zhiyingzzhou/renewlet.git 2>/dev/null || git remote set-url upstream https://github.com/zhiyingzzhou/renewlet.git
-          git fetch upstream main
-          upstream_ref="FETCH_HEAD"
-          upstream_sha="$(git rev-parse --short=12 "${upstream_ref}")"
+          git fetch --no-tags upstream "${upstream_ref_input}"
+          upstream_commit="$(git rev-parse --verify "FETCH_HEAD^{commit}")"
+          if [ -n "${expected_sha_input}" ] && [ "${upstream_commit}" != "${expected_sha_input}" ]; then
+            echo "::error title=Upstream SHA mismatch::Ref '${upstream_ref_input}' resolved to ${upstream_commit}, expected ${expected_sha_input}."
+            exit 1
+          fi
+          upstream_sha="$(git rev-parse --short=12 "${upstream_commit}")"
+          echo "Resolved upstream ref '${upstream_ref_input}' to commit ${upstream_commit}"
 
           # 生成仓库和上游没有 fork 关系；这里只同步文件树，并保留用户仓库里的 Cloudflare 资源配置和 workflow 入口。
           # 读取二次开发排除清单：这些路径（含整棵子目录）不随上游镜像被覆盖或删除。
@@ -145,7 +196,7 @@ jobs:
           fi
 
           # 只同步文件树，并保留二次开发目录（见 .upstream-sync-keep）与仓库自有的 Cloudflare 配置 / workflow 入口。
-          git restore --source "${upstream_ref}" --staged --worktree -- ':/' "${exclude_args[@]}"
+          git restore --source "${upstream_commit}" --staged --worktree -- ':/' "${exclude_args[@]}"
 
           if [ -f "${workflows_present}" ]; then
             rm -rf .github/workflows
@@ -222,6 +273,7 @@ jobs:
           const r2 = findBinding(config, "r2_buckets", "ASSETS_BUCKET");
           const queue = findQueueProducer(config, "MEDIA_ICON_INDEX_REFRESH_QUEUE");
           config.name = preserved.name;
+          config.main = preserved.main;
           d1.database_name = preserved.database_name;
           d1.database_id = preserved.database_id;
           r2.bucket_name = preserved.bucket_name;
@@ -242,6 +294,12 @@ jobs:
             ...(config.vars && typeof config.vars === "object" && !Array.isArray(config.vars) ? config.vars : {}),
             ...preserved.vars,
           };
+          if (typeof config.main !== "string" || config.main !== preserved.main) {
+            throw new Error(`wrangler.jsonc main entry mismatch after sync: expected ${preserved.main}, got ${config.main}`);
+          }
+          if (d1.database_id !== preserved.database_id || d1.database_id === "00000000-0000-0000-0000-000000000000") {
+            throw new Error("wrangler.jsonc DB database_id was not preserved properly.");
+          }
           writeFileSync("wrangler.jsonc", `${JSON.stringify(config, null, 2)}\n`);
           NODE
 
@@ -259,9 +317,9 @@ jobs:
 
           git add -A
           if git diff --cached --quiet; then
-            echo "Renewlet upstream ${upstream_sha} is already applied. No commit was created."
+            echo "Renewlet upstream ${upstream_ref_input} (${upstream_sha}) is already applied. No commit was created."
             exit 0
           fi
 
-          git commit -m "chore: sync Renewlet upstream ${upstream_sha}"
+          git commit -m "chore: sync Renewlet upstream ${upstream_ref_input} (${upstream_sha})"
           git push origin "HEAD:${target_branch}"

@@ -12,7 +12,6 @@
  * - 首页统计由 `useDashboardStats` 生成，CRUD 弹窗状态由 `useSubscriptionCrud` 管理。
  */
 
-import { useCallback, useMemo } from "react";
 import Link from '@/components/router-link';
 import type { Subscription, SubscriptionCollectionItem } from "@/types/subscription";
 import { Header } from "@/components/header";
@@ -40,32 +39,36 @@ import { useI18n } from "@/i18n/I18nProvider";
 import { DEFAULT_NOTIFICATION_REMINDER_DAYS } from "@/types/subscription";
 import { useSubscriptionDetailDialog } from "@/hooks/use-subscription-detail-dialog";
 import { useSubscriptionCalendarDialog } from "@/hooks/use-subscription-calendar-dialog";
-import { todayDateOnlyInTimeZone } from "@/lib/time/date-only";
+import { useZonedToday } from "@/hooks/use-zoned-today";
 import { formatCompactCurrencyAmount } from "@/lib/currency";
 import { cn } from "@/lib/utils";
+import { useRouteReady } from "@/components/route-progress";
 
 const EMPTY_SUBSCRIPTIONS: SubscriptionCollectionItem[] = [];
 
 /** 仪表盘页面组件。 */
 export default function Index() {
+  "use memo";
   const subscriptionsQuery = useSubscriptionAnalytics();
   const subscriptions = subscriptionsQuery.data ?? EMPTY_SUBSCRIPTIONS;
   const facetsQuery = useSubscriptionFacets();
   const settingsQuery = useSettings();
+  useRouteReady(subscriptionsQuery.isPending || settingsQuery.isPending);
   const settings = settingsQuery.data;
   const { config } = useCustomConfigState();
   const { t, locale, formatCurrency } = useI18n();
   const exchangeRateProvider = settings?.exchangeRateProvider;
-  const { convert, loading: ratesLoading, sourceDate: ratesSourceDate } = useReportExchangeRates(exchangeRateProvider);
+  const { convert, loading: ratesLoading, sourceDate: ratesSourceDate, reportBasisStatus, activeProvider } = useReportExchangeRates(exchangeRateProvider);
   const currencyRatesReady = Boolean(ratesSourceDate) && !ratesLoading;
   const defaultCurrency = settings?.defaultCurrency ?? "CNY";
   const priceReferenceCurrency = settings ? resolveSubscriptionPriceReferenceCurrency(settings) : null;
   const timeZone = settings?.timezone ?? "UTC";
   const inheritedReminderDays = settings?.notificationReminderDays ?? DEFAULT_NOTIFICATION_REMINDER_DAYS;
-  const categoryByValue = useMemo(() => new Map(config.categories.map((category) => [category.value, category])), [config.categories]);
-  const paymentMethodByValue = useMemo(() => new Map(config.paymentMethods.map((method) => [method.value, method])), [config.paymentMethods]);
+  const categoryByValue = new Map(config.categories.map((category) => [category.value, category]));
+  const paymentMethodByValue = new Map(config.paymentMethods.map((method) => [method.value, method]));
   const availableTags = facetsQuery.data?.tags ?? [];
-  const today = useMemo(() => todayDateOnlyInTimeZone(new Date(), timeZone), [timeZone]);
+  // 页面级 today 是 Dashboard 全部日期派生的单一时钟，账号午夜到达时卡片、统计和提醒一起刷新。
+  const today = useZonedToday(timeZone);
   const {
     detailDialogOpen,
     selectedDetailSubscription,
@@ -79,13 +82,16 @@ export default function Index() {
     subscriptions,
     defaultCurrency,
     convert,
-    timeZone,
+    today,
     inheritedReminderDays,
   );
   const {
     editingSubscription,
     editingCollectionItem,
     editDialogOpen,
+    resumeEdit,
+    editRestoreFocusRef,
+    handlePauseSubscription,
     editDetailPending,
     handleAddSubscription,
     handleDeleteSubscription,
@@ -95,9 +101,9 @@ export default function Index() {
     handleEditDialogOpenChange,
     handlePrefetchSubscription,
   } = useSubscriptionCrud(subscriptions);
-  const handleEditFromDetail = useCallback((subscription: Subscription) => {
+  const handleEditFromDetail = (subscription: Subscription) => {
     handleEditSubscription(subscription.id);
-  }, [handleEditSubscription]);
+  };
 
   // 只有页面主数据还没有首屏结果时才展示骨架屏。
   // 汇率刷新期间保留已有内容，并在统计卡片副标题里提示加载状态，避免整页闪回 loading。
@@ -139,7 +145,10 @@ export default function Index() {
             value={formatCurrency(totalMonthly, defaultCurrency)}
             subtitle={t("dashboard.monthlySpendSubtitle", {
               amount: formatCompactCurrencyAmount(totalDaily, defaultCurrency, locale),
-              rates: ratesLoading ? t("dashboard.ratesLoading") : t("dashboard.realTimeRates", { currency: defaultCurrency }),
+              rates: reportBasisStatus.locked ? t("publicStatus.moneySubtitleLocked", { month: reportBasisStatus.month })
+                : ratesLoading ? t("dashboard.ratesLoading")
+                : activeProvider === "builtin" ? t("dashboard.builtinRates")
+                : t("dashboard.realTimeRates", { currency: defaultCurrency }),
             })}
             icon={<CreditCard className="h-6 w-6" />}
             variant="primary"
@@ -182,7 +191,7 @@ export default function Index() {
           {/* 订阅列表 */}
           <div className="lg:col-span-2">
             <div className="mb-5 flex items-center justify-between">
-              <h2 className="text-lg font-semibold text-foreground">{t("dashboard.recentSubscriptions")}</h2>
+              <h2 tabIndex={-1} data-subscription-list-heading="" className="text-lg font-semibold text-foreground">{t("dashboard.recentSubscriptions")}</h2>
               <Link href="/subscriptions">
                 <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-foreground">
                   {t("dashboard.viewAll", { count: subscriptions.length })}
@@ -210,7 +219,7 @@ export default function Index() {
                   <div key={sub.id} className="h-full animate-fade-in" style={{ animationDelay: `${index * 50}ms` }}>
                     <SubscriptionCard
                       subscription={sub}
-                      timeZone={timeZone}
+                      today={today}
                       inheritedReminderDays={inheritedReminderDays}
                       currencyConvert={convert}
                       currencyRatesReady={currencyRatesReady}
@@ -218,6 +227,7 @@ export default function Index() {
                       categoryByValue={categoryByValue}
                       paymentMethodByValue={paymentMethodByValue}
                       onEdit={handleEditSubscription}
+                      onPause={handlePauseSubscription}
                       onDelete={handleDeleteSubscription}
                       onTogglePublicHidden={handleTogglePublicHiddenSubscription}
                       onViewDetails={handleViewDetails}
@@ -248,18 +258,22 @@ export default function Index() {
                 subscriptions={subscriptions}
                 categories={config.categories}
                 defaultCurrency={defaultCurrency}
-                timeZone={timeZone}
+                today={today}
                 convert={convert}
               />
             </div>
 
             {/* 即将续费 */}
             <div className="rounded-xl border border-border bg-card p-6 shadow-card">
-              <h3 className="mb-4 text-lg font-semibold text-foreground">{t("dashboard.upcomingRenewals")}</h3>
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-lg font-semibold text-foreground">{t("dashboard.upcomingRenewals")}</h3>
+                <Button asChild variant="ghost" size="sm" className="text-muted-foreground hover:text-foreground">
+                  <Link href="/calendar">{t("upcoming.viewCalendar")}</Link>
+                </Button>
+              </div>
               <UpcomingRenewals
                 subscriptions={subscriptions}
-                timeZone={timeZone}
-                notificationReminderDays={inheritedReminderDays}
+                today={today}
               />
             </div>
           </div>
@@ -270,6 +284,8 @@ export default function Index() {
         subscription={editingSubscription}
         loadingPreview={editingCollectionItem}
         open={editDialogOpen}
+        restoreFocusRef={editRestoreFocusRef}
+        resume={resumeEdit}
         onOpenChange={handleEditDialogOpenChange}
         onSave={handleSaveSubscription}
         availableTags={availableTags}

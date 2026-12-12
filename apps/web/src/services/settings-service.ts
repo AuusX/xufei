@@ -2,7 +2,6 @@ import { apiFetch } from "@/lib/api-client";
 import {
   appSettingsSecretStatus,
   settingsResponseSchema,
-  type ApiAppSettings,
   type PublicAppSettings,
   type SettingsSecretStatus,
   type SettingsSecretUpdates,
@@ -12,7 +11,7 @@ import {
 import { getApiLocale } from "@/i18n/api-locale";
 import { translate } from "@/i18n/messages";
 import { getSystemTimeZone } from "@/lib/time/time-zone";
-import { getCurrentUserId } from "@/lib/pocketbase";
+import { getProductCurrentUserId } from "@/services/product-session";
 import { normalizeSettingsValue } from "@renewlet/shared/settings-normalization";
 import {
   DEFAULT_SETTINGS,
@@ -20,6 +19,8 @@ import {
   WEBHOOK_PAYLOAD_PLACEHOLDER,
   type AppSettings,
 } from "@/types/subscription";
+
+const SETTINGS_URL = "/api/app/settings?include=emailCopy";
 
 function clearLegacyWebhookExample(value: string, legacyExample: string) {
   return value.trim() === legacyExample ? "" : value;
@@ -58,24 +59,27 @@ function editableSettingsFromPublicView(settings: PublicAppSettings): AppSetting
 /** 设置服务统一调用 Renewlet 产品 API；Docker 端也不能回退到 PocketBase collection REST。 */
 export const settingsService = {
   async get(signal?: AbortSignal): Promise<SettingsReadModel> {
-    const userId = getCurrentUserId();
+    const userId = getProductCurrentUserId();
     if (!userId) return { settings: DEFAULT_SETTINGS, secretStatus: EMPTY_SETTINGS_SECRET_STATUS };
-    const data = await apiFetch("/api/app/settings", settingsResponseSchema, signal ? { signal } : undefined);
+    const data = await apiFetch(SETTINGS_URL, settingsResponseSchema, signal ? { signal } : undefined);
     return { settings: editableSettingsFromPublicView(data.settings), secretStatus: data.secretStatus };
   },
 
   async update(
-    current: AppSettings,
+    baseline: AppSettings,
     patch: Partial<AppSettings>,
     secretUpdates: SettingsSecretUpdates = {},
   ): Promise<SettingsReadModel> {
-    const userId = getCurrentUserId();
+    const userId = getProductCurrentUserId();
     if (!userId) throw new Error(translate(getApiLocale(), "auth.loginRequired"));
-    const next = normalizeSettings({ ...current, ...patch });
-    // 浏览器只发送公开 settings 与判别式 secret mutation；任何 draft secret 都不会混入普通字段。
-    const data = await apiFetch("/api/app/settings", settingsResponseSchema, {
+    const before = toPublicAppSettings(baseline);
+    const after = toPublicAppSettings(normalizeSettings({ ...baseline, ...patch }));
+    // 只比较脱敏后的显式字段。旧页面可能已改了预算，归一化也可能为旧服务端补出它不接受的文案默认值。
+    const changes = Object.fromEntries(Object.entries(after).filter(([key, value]) =>
+      Object.hasOwn(patch, key) && JSON.stringify(value) !== JSON.stringify(before[key as keyof PublicAppSettings])));
+    const data = await apiFetch(SETTINGS_URL, settingsResponseSchema, {
       method: "PUT",
-      body: JSON.stringify({ ...toPublicAppSettings(next satisfies ApiAppSettings), secretUpdates }),
+      body: JSON.stringify({ ...changes, secretUpdates }),
     });
     return { settings: editableSettingsFromPublicView(data.settings), secretStatus: data.secretStatus };
   },

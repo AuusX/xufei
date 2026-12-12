@@ -1,6 +1,7 @@
 // Worker 公开展示页测试保护 bearer token、字段 allowlist、隐藏过滤和 R2 私有资产代理边界。
 import { createDefaultAppSettings } from "@renewlet/shared/settings-defaults";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import labelFixtures from "../../../packages/shared/src/contract-fixtures/config-label-locales.json";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readSuccessData } from "./api-test-helpers";
 import {
   createPublicStatusPage,
@@ -132,12 +133,18 @@ class PublicStatusTestStatement {
   }
 
   async all<T>(): Promise<D1Result<T>> {
-    if (this.sql.includes("FROM subscriptions")) {
-      const [userId, limit] = this.values as [string, number];
+    if (this.sql.includes("INNER JOIN subscriptions AS sub")) {
+      const [today, userId, limit] = this.values as [string, string, number];
+      const inactive = (row: SubscriptionRow) => {
+        if (row.status === "expired" || row.status === "paused" || row.status === "cancelled") return 1;
+        if (row.billing_cycle === "one-time" && !row.one_time_term_count) return 0;
+        return (row.status === "active" || row.status === "trial") && row.next_billing_date < today ? 1 : 0;
+      };
       const rows = this.state.subscriptions
         .filter((row) => row.user_id === userId && row.public_hidden === 0)
         .sort((left, right) => (
           right.pinned - left.pinned
+          || inactive(left) - inactive(right)
           || right.created_at.localeCompare(left.created_at)
           || right.id.localeCompare(left.id)
         ))
@@ -149,22 +156,26 @@ class PublicStatusTestStatement {
 
   async run(): Promise<D1Result> {
     if (this.sql.includes("INSERT INTO public_status_pages")) {
-      const [id, userId, token, showPrices, createdAt, updatedAt] = this.values as [string, string, string, number, string, string];
+      const [id, userId, token, showPrices, hideExpired, hideLifetime, createdAt, updatedAt] = this.values as [string, string, string, number, number, number, string, string];
       this.state.pages.push({
         id,
         user_id: userId,
         token,
         show_prices: showPrices,
+        hide_expired: hideExpired,
+        hide_lifetime: hideLifetime,
         created_at: createdAt,
         updated_at: updatedAt,
       });
       return d1Result([]);
     }
     if (this.sql.includes("UPDATE public_status_pages SET show_prices")) {
-      const [showPrices, updatedAt, userId] = this.values as [number, string, string];
+      const [showPrices, hideExpired, hideLifetime, updatedAt, userId] = this.values as [number, number, number, string, string];
       const page = this.state.pages.find((item) => item.user_id === userId);
       if (page) {
         page.show_prices = showPrices;
+        page.hide_expired = hideExpired;
+        page.hide_lifetime = hideLifetime;
         page.updated_at = updatedAt;
       }
       return d1Result([]);
@@ -201,6 +212,8 @@ function publicPage(overrides: Partial<PublicStatusPageRow> = {}): PublicStatusP
     user_id: USER_ID,
     token: TOKEN,
     show_prices: 0,
+    hide_expired: 0,
+    hide_lifetime: 0,
     created_at: "2026-06-07T00:00:00.000Z",
     updated_at: "2026-06-07T00:00:00.000Z",
     ...overrides,
@@ -214,6 +227,8 @@ function subscriptionRow(overrides: Partial<SubscriptionRow> = {}): Subscription
     name: "Visible Plan",
     logo: null,
     price: "12",
+    balance: null,
+    balance_currency: null,
     currency: "USD",
     billing_cycle: "monthly",
     custom_days: null,
@@ -288,16 +303,31 @@ function r2Object(body: string, contentType: string): R2ObjectBody {
 }
 
 beforeEach(() => {
+  // 公开状态同时投影 asOf 与有效状态；固定 Date 才能让两者共享同一账号日界线。
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-06-07T12:00:00.000Z"));
   authMocks.requireAuth.mockReset();
   authMocks.requireAuth.mockResolvedValue({ user: { id: USER_ID }, session: { id: "ses" } });
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe("public status worker handlers", () => {
+  it.each([false, true])("never exposes balance in raw public response, showPrices=%s", async (showPrices) => {
+    const env = createEnv({ pages: [publicPage({ show_prices: Number(showPrices) })],
+      subscriptions: [subscriptionRow({ balance: "98765.4321", balance_currency: "EUR" })] });
+    const response = await readPublicStatus(publicRequest(`/api/public/status/${TOKEN}`), env, TOKEN);
+    const raw = await response.text();
+    expect(response.status).toBe(200);
+    expect(raw).not.toMatch(/balance|98765/);
+  });
   it("manages the private public status URL lifecycle without exposing token as a setting", async () => {
     const env = createEnv();
 
     const disabledResponse = await readPublicStatusPage(authorizedRequest("/api/app/public-status-page"), env);
-    expect(await readSuccessData(disabledResponse)).toEqual({ publicStatusPage: { enabled: false, showPrices: false } });
+    expect(await readSuccessData(disabledResponse)).toEqual({ publicStatusPage: { enabled: false, showPrices: false, hideExpired: false, hideLifetime: false } });
 
     const createResponse = await createPublicStatusPage(authorizedRequest("/api/app/public-status-page", {
       method: "POST",
@@ -308,19 +338,33 @@ describe("public status worker handlers", () => {
     expect(created.publicStatusPage).toMatchObject({
       enabled: true,
       pageUrl: `https://renewlet.test/status/${TOKEN}`,
-      showPrices: false,
+      showPrices: false, hideExpired: false, hideLifetime: false,
     });
     expect(created.publicStatusPage).not.toHaveProperty("token");
 
     const updateResponse = await updatePublicStatusPage(authorizedRequest("/api/app/public-status-page", {
       method: "PATCH",
-      body: JSON.stringify({ showPrices: true }),
+      body: JSON.stringify({ showPrices: true, hideExpired: false, hideLifetime: false }),
     }), env);
     expect(await readSuccessData(updateResponse)).toMatchObject({ publicStatusPage: { enabled: true, showPrices: true } });
 
     const deleteResponse = await deletePublicStatusPage(authorizedRequest("/api/app/public-status-page", { method: "DELETE" }), env);
     expect(deleteResponse.status).toBe(200);
     await expect(readPublicStatus(publicRequest(`/api/public/status/${TOKEN}`), env, TOKEN)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it.each(labelFixtures.filter(({ key }) => key?.startsWith("category.") || key === null))("renders Russian public labels for $name", async ({ labels, expected, value }) => {
+    const env = createEnv({
+      pages: [publicPage()],
+      subscriptions: [subscriptionRow({ category: value })],
+      customConfigJson: JSON.stringify({
+        categories: [{ id: value, value, labels }],
+        statuses: [], paymentMethods: [], currencies: [],
+      }),
+    });
+    const response = await readPublicStatus(publicRequest(`/api/public/status/${TOKEN}`, "ru-RU"), env, TOKEN);
+    const data = await readSuccessData<{ subscriptions: Array<{ category: { label: string } }> }>(response);
+    expect(data.subscriptions[0]?.category.label).toBe(expected["ru-RU"]);
   });
 
   it("returns a minimal public allowlist, filters hidden subscriptions, and only includes prices when enabled", async () => {
@@ -336,14 +380,15 @@ describe("public status worker handlers", () => {
     });
 
     const response = await readPublicStatus(publicRequest(`/api/public/status/${TOKEN}`), env, TOKEN);
-    const data = await readSuccessData<{ subscriptions: Array<Record<string, unknown>>; page: { showPrices: boolean; currency?: string } }>(response);
+    const data = await readSuccessData<{ subscriptions: Array<Record<string, unknown>>; page: { showPrices: boolean; asOf: string; currency?: string } }>(response);
 
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(response.headers.get("x-content-type-options")).toBe("nosniff");
     expect(response.headers.get("x-robots-tag")).toBe("noindex, nofollow");
     expect(data.page.showPrices).toBe(false);
+    expect(data.page.asOf).toMatch(/^\d{4}-\d{2}-\d{2}$/u);
     expect(data.page).not.toHaveProperty("currency");
-    expect(data.subscriptions.map((item) => item["name"])).toEqual(["Pinned Plan", "Legacy Overdue", "Later Plan", "Visible Plan"]);
+    expect(data.subscriptions.map((item) => item["name"])).toEqual(["Pinned Plan", "Later Plan", "Visible Plan", "Legacy Overdue"]);
     expect(data.subscriptions.some((item) => item["name"] === "Hidden Plan")).toBe(false);
     expect(data.subscriptions.find((item) => item["name"] === "Legacy Overdue")).toMatchObject({ status: "expired" });
     expect(data.subscriptions[0]).toEqual(expect.objectContaining({
@@ -390,6 +435,61 @@ describe("public status worker handlers", () => {
     });
   });
 
+  it("publishes buyout purchase dates without a future billing event or hidden price fields", async () => {
+    const env = createEnv({
+      pages: [publicPage()],
+      subscriptions: [subscriptionRow({
+        id: "sub_buyout",
+        name: "Lifetime License",
+        billing_cycle: "one-time",
+        one_time_term_count: null,
+        one_time_term_unit: null,
+        start_date: "2026-05-01",
+        next_billing_date: "2026-05-01",
+        auto_renew: 0,
+        auto_calculate_next_billing_date: 0,
+      })],
+    });
+
+    const response = await readPublicStatus(publicRequest(`/api/public/status/${TOKEN}`), env, TOKEN);
+    const data = await readSuccessData<{ subscriptions: Array<Record<string, unknown>> }>(response);
+    expect(data.subscriptions[0]).toMatchObject({
+      name: "Lifetime License",
+      startDate: "2026-05-01",
+      nextBillingDate: null,
+    });
+    expect(data.subscriptions[0]).not.toHaveProperty("price");
+    expect(data.subscriptions[0]).not.toHaveProperty("billingCycle");
+  });
+
+  it("normalizes historical non-positive terms to the priced buyout projection", async () => {
+    const env = createEnv({
+      pages: [publicPage({ show_prices: 1 })],
+      subscriptions: [subscriptionRow({
+        id: "sub_historical_buyout",
+        name: "Historical Lifetime License",
+        billing_cycle: "one-time",
+        one_time_term_count: -1,
+        one_time_term_unit: "month",
+        start_date: "2026-05-01",
+        next_billing_date: "2026-05-01",
+        auto_renew: 0,
+        auto_calculate_next_billing_date: 0,
+      })],
+    });
+
+    const response = await readPublicStatus(publicRequest(`/api/public/status/${TOKEN}`), env, TOKEN);
+    const data = await readSuccessData<{ subscriptions: Array<Record<string, unknown>> }>(response);
+    expect(data.subscriptions[0]).toMatchObject({
+      billingCycle: "one-time",
+      nextBillingDate: null,
+      price: "12",
+      currency: "USD",
+    });
+    expect(data.subscriptions[0]).not.toHaveProperty("oneTimeTermCount");
+    expect(data.subscriptions[0]).not.toHaveProperty("oneTimeTermUnit");
+  });
+
   it("returns null start dates for public recurring subscriptions with unknown starts", async () => {
     const env = createEnv({
       pages: [publicPage()],
@@ -404,7 +504,7 @@ describe("public status worker handlers", () => {
     });
 
     const response = await readPublicStatus(publicRequest(`/api/public/status/${TOKEN}`), env, TOKEN);
-    const data = await readSuccessData<{ subscriptions: Array<{ startDate: string | null; nextBillingDate: string }> }>(response);
+    const data = await readSuccessData<{ subscriptions: Array<{ startDate: string | null; nextBillingDate: string | null }> }>(response);
 
     expect(data.subscriptions[0]).toMatchObject({
       startDate: null,

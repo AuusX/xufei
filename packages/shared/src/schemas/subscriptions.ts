@@ -6,6 +6,7 @@ import {
   costSharingMemberJoinedDatesWithinRange,
 } from "../cost-sharing";
 import { moneyStringSchema } from "../money";
+import { subscriptionBalanceCheck, subscriptionBalanceWriteShape, subscriptionBalanceReadShape } from "./subscription-balance";
 import { apiSuccessResponseSchema } from "./api";
 import { okResponseSchema } from "./common";
 import {
@@ -82,7 +83,7 @@ const optionalLogoReferenceSchema = logoReferenceSchema.nullable().optional();
 const tagsSchema = z.array(z.string().trim().min(1).max(40)).max(100).optional();
 const extraSchema = z.record(z.string(), z.unknown()).optional();
 export const SUBSCRIPTION_PAYMENT_METHOD_NONE = "__none";
-export const SUBSCRIPTION_QUERY_RENEWALS = ["auto", "manual", "one-time"] as const;
+export const SUBSCRIPTION_PAYMENT_TYPES = ["auto", "manual", "one-time-buyout", "one-time-fixed-term"] as const;
 export const SUBSCRIPTION_REMINDER_MODES = ["disabled", "inherit", "custom"] as const;
 export const SUBSCRIPTION_RENEW_MODES = ["continue", "restart"] as const;
 const queryBooleanSchema = z.preprocess((value) => {
@@ -177,7 +178,10 @@ export function costSharingCollectionReminderMatchesBillingCycle(value: {
   costSharing?: z.infer<typeof costSharingSchema> | null | undefined;
 }): boolean {
   // 买断记录没有可推进的家庭收款周期；启用状态必须在写入边界拒绝，而不是让 cron 镜像生成无效候选。
-  if (value.billingCycle !== "one-time" || value.oneTimeTermCount) return true;
+  if (
+    value.billingCycle !== "one-time"
+    || (typeof value.oneTimeTermCount === "number" && value.oneTimeTermCount > 0)
+  ) return true;
   return value.costSharing?.collectionReminder?.enabled !== true;
 }
 
@@ -212,6 +216,7 @@ export function costSharingMemberJoinedDateRangeIsValid(value: {
  * PocketBase schema/hooks、D1 row 转换和前端 domain 类型，不能只改某一个运行面。
  */
 const subscriptionWriteFieldShape = {
+  ...subscriptionBalanceWriteShape,
   name: z.string().trim().min(1).max(120),
   logo: optionalLogoReferenceSchema,
   price: moneyStringSchema,
@@ -253,6 +258,7 @@ const subscriptionCreateBodyShape = {
 
 export const subscriptionCreateBodySchema = z.object(subscriptionCreateBodyShape)
   .strict()
+  .check(subscriptionBalanceCheck)
   .refine(customCycleFieldsAreConsistent, {
     path: ["customCycleUnit"],
     message: "Custom cycle count and unit are required",
@@ -282,9 +288,13 @@ export const subscriptionCreateBodySchema = z.object(subscriptionCreateBodyShape
     message: "Cost sharing member joined date is outside the subscription date range",
   });
 
-export const subscriptionUpdateBodySchema = z.object(subscriptionWriteFieldShape)
+export const subscriptionUpdateBodySchema = z.object({
+  ...subscriptionWriteFieldShape,
+  expectedUpdatedAt: z.string().max(64).datetime({ offset: true }),
+})
   .strict()
   .partial()
+  .check(subscriptionBalanceCheck)
   .refine(customCycleFieldsAreConsistent, {
     path: ["customCycleUnit"],
     message: "Custom cycle count and unit are required",
@@ -300,15 +310,25 @@ export const subscriptionUpdateBodySchema = z.object(subscriptionWriteFieldShape
     path: ["oneTimeTermCount"],
     message: "Invalid one-time term",
   })
-  .refine((obj) => Object.keys(obj).length > 0, { message: "Empty payload" });
+  .refine((obj) => Object.keys(obj).some((key) => key !== "expectedUpdatedAt"), { message: "Empty payload" });
 
 export const subscriptionRenewBodySchema = z.object({
+  // 同一次确认绑定原账单日和服务端版本，过期草稿或响应丢失后的重放不能多推进一期。
+  expectedNextBillingDate: dateInputSchema,
+  expectedUpdatedAt: z.string().max(64).datetime({ offset: true }),
   mode: z.enum(SUBSCRIPTION_RENEW_MODES),
   price: moneyStringSchema,
   currency: z.string().trim().regex(/^[A-Z]{3}$/),
   startDate: nullableDateInputSchema.optional(),
   nextBillingDate: dateInputSchema,
   autoCalculateNextBillingDate: z.boolean(),
+  // 重开只允许确认成员日期；成员身份、金额及提醒配置仍从当前事实读取。
+  costSharingMemberJoinedDates: z.array(z.object({
+    id: z.string().trim().min(1).max(80),
+    joinedDate: dateInputSchema,
+  }).strict()).max(20).refine((members) => new Set(members.map((member) => member.id)).size === members.length, {
+    message: "Duplicate cost sharing member",
+  }).optional(),
 }).strict()
   .describe("手动续订请求：显式选择延续原锚点或从新日期重开，并允许同步调整价格/币种。")
   .refine((value) => value.mode !== "restart" || value.startDate !== undefined && value.startDate !== null, {
@@ -318,9 +338,14 @@ export const subscriptionRenewBodySchema = z.object({
   .refine((value) => value.startDate === undefined || value.startDate === null || value.nextBillingDate >= value.startDate, {
     path: ["nextBillingDate"],
     message: "Next billing date must not be before start date",
+  })
+  .refine((value) => value.mode === "restart" || value.costSharingMemberJoinedDates === undefined, {
+    path: ["costSharingMemberJoinedDates"],
+    message: "Member dates can only be changed when restarting a subscription",
   });
 
 const apiSubscriptionCollectionItemShape = {
+  ...subscriptionBalanceReadShape,
   id: z.string(),
   name: z.string(),
   price: moneyStringSchema,
@@ -454,6 +479,7 @@ export const apiSubscriptionCollectionItemSchema = z.union(createSubscriptionCyc
   ...apiSubscriptionCollectionItemShape,
   logo: logoReferenceSchema.optional(),
 })).check(
+  subscriptionBalanceCheck,
   startDateRequirementCheck,
   subscriptionDateOrderCheck,
   subscriptionRenewalFieldsCheck,
@@ -468,6 +494,7 @@ export function createApiSubscriptionSchema(logoSchema: z.ZodType<string>) {
     logo: logoSchema.optional(),
     ...apiSubscriptionDetailShape,
   })).check(
+    subscriptionBalanceCheck,
     startDateRequirementCheck,
     subscriptionDateOrderCheck,
     subscriptionRenewalFieldsCheck,
@@ -489,7 +516,7 @@ const subscriptionCollectionFilterShape = {
   paymentMethod: z.array(z.string().trim().min(1).max(80)).max(200).optional(),
   currency: z.array(z.string().trim().regex(/^[A-Z]{3}$/)).max(50).optional(),
   status: z.enum(SUBSCRIPTION_STATUSES).optional(),
-  renewal: z.enum(SUBSCRIPTION_QUERY_RENEWALS).optional(),
+  paymentType: z.enum(SUBSCRIPTION_PAYMENT_TYPES).optional(),
   nextBillingFrom: dateInputSchema.optional(),
   nextBillingTo: dateInputSchema.optional(),
   pinned: queryBooleanSchema.optional(),
@@ -555,8 +582,28 @@ export const subscriptionFacetsPayloadSchema = z.object({
   tags: z.array(z.string().min(1)),
   visibleCount: z.number().int().nonnegative(),
   hiddenCount: z.number().int().nonnegative(),
+  expiredCount: z.number().int().nonnegative(),
+  lifetimeCount: z.number().int().nonnegative(),
 }).strict();
 export const subscriptionFacetsResponseSchema = apiSuccessResponseSchema(subscriptionFacetsPayloadSchema);
+
+const publicVisibilityCategorySchema = z.enum(["expired", "lifetime"]);
+const subscriptionBulkPublicVisibilitySelectionSchema = z.union([
+  z.object({ ids: z.array(z.string().trim().min(1).max(80)).min(1).max(SUBSCRIPTION_INDEX_LIMIT) }).strict(),
+  z.object({ categories: z.array(publicVisibilityCategorySchema).min(1).max(2) }).strict(),
+]);
+export const subscriptionBulkPublicVisibilityRequestSchema = z.object({
+  selection: subscriptionBulkPublicVisibilitySelectionSchema,
+  publicHidden: z.boolean(),
+  dryRun: z.boolean().default(false),
+}).strict();
+export const subscriptionBulkPublicVisibilityPayloadSchema = z.object({
+  matchedCount: z.number().int().nonnegative(),
+  changedCount: z.number().int().nonnegative(),
+  skippedCount: z.number().int().nonnegative(),
+  failedIds: z.array(z.string()),
+}).strict();
+export const subscriptionBulkPublicVisibilityResponseSchema = apiSuccessResponseSchema(subscriptionBulkPublicVisibilityPayloadSchema);
 
 export const subscriptionsExportPayloadSchema = z.object({
   subscriptions: z.array(apiSubscriptionSchema),
@@ -575,6 +622,8 @@ export type SubscriptionsIndexResponse = z.infer<typeof subscriptionsIndexPayloa
 export type SubscriptionsAnalyticsResponse = z.infer<typeof subscriptionsAnalyticsPayloadSchema>;
 export type SubscriptionsCalendarResponse = z.infer<typeof subscriptionsCalendarPayloadSchema>;
 export type SubscriptionFacetsResponse = z.infer<typeof subscriptionFacetsPayloadSchema>;
+export type SubscriptionBulkPublicVisibilityRequest = z.infer<typeof subscriptionBulkPublicVisibilityRequestSchema>;
+export type SubscriptionBulkPublicVisibilityResponse = z.infer<typeof subscriptionBulkPublicVisibilityPayloadSchema>;
 export type SubscriptionsExportResponse = z.infer<typeof subscriptionsExportPayloadSchema>;
 export type SubscriptionResponse = z.infer<typeof subscriptionPayloadSchema>;
 export type SubscriptionRenewBody = z.infer<typeof subscriptionRenewBodySchema>;

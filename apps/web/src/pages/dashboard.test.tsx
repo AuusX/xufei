@@ -33,7 +33,9 @@ const mocks = vi.hoisted(() => ({
   handleTogglePublicHiddenSubscription: vi.fn(),
   handleSaveSubscription: vi.fn(),
   ratesLoading: false,
-  upcomingRenewalsCalls: [] as Array<{ count: number; timeZone: string; notificationReminderDays: number }>,
+  ratesLocked: true,
+  provider: "exchange-api",
+  upcomingRenewalsCalls: [] as Array<{ count: number; today: string }>,
   useSettings: vi.fn(),
   useSubscriptionAnalytics: vi.fn<() => MockSubscriptionAnalyticsResult>(),
   useSubscriptionDetail: vi.fn<(id: string | null) => MockSubscriptionDetailResult>(),
@@ -57,12 +59,14 @@ vi.mock("@/components/loading-skeleton", () => ({
 vi.mock("@/components/subscription-card", () => ({
   SubscriptionCard: ({
     subscription,
+    today,
     inheritedReminderDays,
     priceReferenceCurrency,
     onTogglePublicHidden,
     onViewDetails,
   }: {
     subscription: SubscriptionCollectionItem;
+    today: string;
     inheritedReminderDays: number;
     priceReferenceCurrency: string | null;
     onTogglePublicHidden?: (id: string) => void;
@@ -72,6 +76,7 @@ vi.mock("@/components/subscription-card", () => ({
       {subscription.name}
       <span data-testid="subscription-card-reminder">{inheritedReminderDays}</span>
       <span data-testid="subscription-card-reference">{priceReferenceCurrency ?? "off"}</span>
+      <span data-testid="subscription-card-today">{today}</span>
       <button type="button" onClick={() => onViewDetails?.(subscription.id)}>
         查看 {subscription.name} 的详情
       </button>
@@ -83,9 +88,9 @@ vi.mock("@/components/subscription-card", () => ({
 }));
 
 vi.mock("@/components/subscription-detail-dialog", () => ({
-  SubscriptionDetailDialog: ({ open, subscription, priceReferenceCurrency }: { open: boolean; subscription: Subscription | null; priceReferenceCurrency: string | null }) => (
+  SubscriptionDetailDialog: ({ open, subscription, today, priceReferenceCurrency }: { open: boolean; subscription: Subscription | null; today: string; priceReferenceCurrency: string | null }) => (
     <div data-testid="subscription-detail-dialog">
-      {open && subscription ? <span>{subscription.name} 详情 {priceReferenceCurrency ?? "off"}</span> : null}
+      {open && subscription ? <span>{subscription.name} 详情 {priceReferenceCurrency ?? "off"} {today}</span> : null}
     </div>
   ),
 }));
@@ -94,16 +99,16 @@ vi.mock("@/components/spending-chart-loader", () => ({
   DeferredSpendingChart: ({
     subscriptions,
     defaultCurrency,
-    timeZone,
+    today,
     convert,
   }: {
     subscriptions: SubscriptionCollectionItem[];
     defaultCurrency: string;
-    timeZone: string;
+    today: string;
     convert: (amount: number | string, fromCurrency: string, toCurrency: string) => number;
   }) => (
     <div data-testid="spending-chart">
-      {subscriptions.length}:{defaultCurrency}:{timeZone}:{convert("1", "USD", "CNY")}
+      {subscriptions.length}:{defaultCurrency}:{today}:{convert("1", "USD", "CNY")}
     </div>
   ),
 }));
@@ -111,14 +116,12 @@ vi.mock("@/components/spending-chart-loader", () => ({
 vi.mock("@/components/upcoming-renewals", () => ({
   UpcomingRenewals: ({
     subscriptions,
-    timeZone,
-    notificationReminderDays,
+    today,
   }: {
     subscriptions: SubscriptionCollectionItem[];
-    timeZone: string;
-    notificationReminderDays: number;
+    today: string;
   }) => {
-    mocks.upcomingRenewalsCalls.push({ count: subscriptions.length, timeZone, notificationReminderDays });
+    mocks.upcomingRenewalsCalls.push({ count: subscriptions.length, today });
     return <div data-testid="upcoming-renewals">{subscriptions.length}</div>;
   },
 }));
@@ -140,8 +143,9 @@ vi.mock("@/hooks/use-report-exchange-rates", () => ({
       return value;
     },
     loading: mocks.ratesLoading,
+    activeProvider: mocks.provider,
     sourceDate: "2026-08-01",
-    reportBasisStatus: { month: "2026-08", locked: true, sourceDate: "2026-08-01", capturedAt: "2026-08-06T00:00:00Z" },
+    reportBasisStatus: { month: "2026-08", locked: mocks.ratesLocked, sourceDate: "2026-08-01", capturedAt: "2026-08-06T00:00:00Z" },
   }),
 }));
 
@@ -149,12 +153,16 @@ vi.mock("@/hooks/use-settings", () => ({
   useSettings: mocks.useSettings,
 }));
 
+vi.mock("@/hooks/use-zoned-today", () => ({
+  useZonedToday: () => "2026-06-15",
+}));
+
 vi.mock("@/hooks/use-subscriptions", () => ({
   prefetchSubscriptionDetail: vi.fn(),
   useSubscriptionAnalytics: mocks.useSubscriptionAnalytics,
   useSubscriptionDetail: mocks.useSubscriptionDetail,
   useSubscriptionFacets: () => ({
-    data: { total: 1, categoryCounts: { productivity: 1 }, tags: [], visibleCount: 1, hiddenCount: 0 },
+    data: { total: 1, categoryCounts: { productivity: 1 }, tags: [], visibleCount: 1, hiddenCount: 0, expiredCount: 0, lifetimeCount: 0 },
   }),
 }));
 
@@ -253,6 +261,8 @@ describe("Dashboard page loading state", () => {
   beforeEach(() => {
     detailSubscriptions.clear();
     mocks.ratesLoading = false;
+    mocks.ratesLocked = true;
+    mocks.provider = "exchange-api";
     mocks.upcomingRenewalsCalls = [];
     mockResolvedDashboardData();
     mocks.useSubscriptionDetail.mockImplementation((id: string | null) => {
@@ -268,6 +278,7 @@ describe("Dashboard page loading state", () => {
 
   it("keeps dashboard content visible while exchange rates are loading", () => {
     mocks.ratesLoading = true;
+    mocks.ratesLocked = false;
 
     renderDashboard();
 
@@ -276,12 +287,12 @@ describe("Dashboard page loading state", () => {
     expect(screen.getByText("Codex Pro")).toBeInTheDocument();
     expect(screen.getByTestId("subscription-card-reminder")).toHaveTextContent("5");
     expect(screen.getByTestId("subscription-card-reference")).toHaveTextContent("USD");
+    expect(screen.getByTestId("subscription-card-today")).toHaveTextContent("2026-06-15");
     expect(mocks.upcomingRenewalsCalls[mocks.upcomingRenewalsCalls.length - 1]).toEqual({
       count: 1,
-      timeZone: "Asia/Shanghai",
-      notificationReminderDays: 5,
+      today: "2026-06-15",
     });
-    expect(screen.getByTestId("spending-chart")).toHaveTextContent("1:CNY:Asia/Shanghai:7");
+    expect(screen.getByTestId("spending-chart")).toHaveTextContent("1:CNY:2026-06-15:7");
     expect(screen.getByText("日均 ¥46.67 · 汇率加载中...")).toBeInTheDocument();
   });
 
@@ -314,8 +325,15 @@ describe("Dashboard page loading state", () => {
     expect(screen.getAllByRole("heading", { name: "从第一个订阅开始" })).toHaveLength(1);
     expect(screen.getByText("添加订阅后，这里会汇总支出、续费和提醒。")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "添加第一个订阅" })).toBeInTheDocument();
-    expect(screen.getByTestId("spending-chart")).toHaveTextContent("0:CNY:Asia/Shanghai:7");
+    expect(screen.getByTestId("spending-chart")).toHaveTextContent("0:CNY:2026-06-15:7");
     expect(screen.getByTestId("upcoming-renewals")).toHaveTextContent("0");
+  });
+
+  it.each([["builtin", "按内置参考汇率换算"], ["exchange-api", "实时汇率换算 (CNY)"]])("shows the actual unlocked %s rate source", (provider, expected) => {
+    mocks.provider = provider;
+    mocks.ratesLocked = false;
+    renderDashboard();
+    expect(screen.getByTestId("dashboard-stat-monthly-spend")).toHaveTextContent(expected);
   });
 
   it("uses compact mobile-first summary cards without changing the desktop columns", () => {
@@ -332,7 +350,7 @@ describe("Dashboard page loading state", () => {
     expect(activeSubscriptions).toHaveClass("p-4", "lg:p-6");
     expect(trials).toHaveClass("p-4", "lg:p-6", "col-span-full", "sm:col-span-1");
     expect(monthlySpend).not.toHaveClass("p-6");
-    expect(screen.getByText("日均 ¥46.67 · 实时汇率换算 (CNY)")).toBeInTheDocument();
+    expect(screen.getByText("日均 ¥46.67 · 使用 2026-08 锁定汇率")).toBeInTheDocument();
   });
 
   it("opens subscription details from a recent subscription card", async () => {
@@ -342,7 +360,7 @@ describe("Dashboard page loading state", () => {
 
     await user.click(screen.getByRole("button", { name: "查看 Codex Pro 的详情" }));
 
-    expect(screen.getByText("Codex Pro 详情 USD")).toBeInTheDocument();
+    expect(screen.getByText("Codex Pro 详情 USD 2026-06-15")).toBeInTheDocument();
   });
 
   it("wires public visibility toggles from recent subscription cards", async () => {
