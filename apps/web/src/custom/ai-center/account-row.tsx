@@ -249,9 +249,9 @@ export function AccountRow({
       className={cn(
         "overflow-hidden rounded-xl border bg-card transition",
         account.effectiveStatus === "expired"
-          ? "border-destructive/35 border-l-2 border-l-destructive bg-destructive/[0.025]"
+          ? "border-destructive/35 border-l-2 border-l-destructive bg-destructive/2.5"
           : account.isExpiringSoon
-            ? "border-amber-500/40 border-l-2 border-l-amber-500 bg-amber-500/[0.025]"
+            ? "border-amber-500/40 border-l-2 border-l-amber-500 bg-amber-500/2.5"
             : "border-border",
         expanded && "shadow-sm ring-1 ring-primary/15",
       )}
@@ -327,7 +327,7 @@ export function AccountRow({
               <span className="flex max-w-full min-w-0 items-center gap-1 text-muted-foreground">
                 <Mail className="h-3.5 w-3.5 shrink-0" />
                 <span
-                  className="max-w-[13rem] truncate font-mono text-foreground/90 sm:max-w-64"
+                  className="max-w-52 truncate font-mono text-foreground/90 sm:max-w-64"
                   title={privacyMode ? undefined : account.email.value}
                 >
                   {displayEmail}
@@ -347,7 +347,7 @@ export function AccountRow({
               privacyMode ? (
                 <span className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-md border bg-muted/40 px-2 py-0.5 text-muted-foreground">
                   <CreditCard className="h-3.5 w-3.5 shrink-0" />
-                  <span className="max-w-[11rem] truncate sm:max-w-44">{cardLabel}</span>
+                  <span className="max-w-44 truncate sm:max-w-44">{cardLabel}</span>
                 </span>
               ) : (
                 <button
@@ -358,7 +358,7 @@ export function AccountRow({
                   className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-md border bg-muted/40 px-2 py-0.5 text-foreground/90 transition hover:border-primary/40 hover:bg-primary/8 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <CreditCard className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                  <span className="max-w-[11rem] truncate sm:max-w-44">{cardLabel}</span>
+                  <span className="max-w-44 truncate sm:max-w-44">{cardLabel}</span>
                 </button>
               )
             ) : null}

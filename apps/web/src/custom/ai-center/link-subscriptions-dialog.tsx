@@ -461,7 +461,7 @@ export function LinkSubscriptionsDialog({
         </div>
 
         {/* 候选订阅列表：小屏与矮屏/软键盘下保留最小可读高度，并配合外层弹窗滚动可达全部控件 */}
-        <div className="min-h-[168px] flex-1 space-y-2 overflow-y-auto pr-0.5 sm:min-h-0 sm:pr-1">
+        <div className="min-h-42 flex-1 space-y-2 overflow-y-auto pr-0.5 sm:min-h-0 sm:pr-1">
           {unlinkedSubscriptions.length === 0 ? (
             <div className="rounded-lg border border-dashed py-10 text-center text-sm text-muted-foreground">
               所有现有订阅均已关联至 AI 中心，暂无待关联订阅。
