@@ -4,10 +4,8 @@
  * 从 carpool-page.tsx 拆出：草稿是「所有输入框的字符串状态」，这里负责把订阅视图转成草稿、把草稿转回
  * 接口负载，并在转换前把不合法的输入拦下来。
  *
- * 为什么校验必须在这一层做：
- * - 姓名为空的成员以前会被**静默丢弃**（连同他的日期/微信/金额），还提示「已保存」；
- * - 「自定义金额」模式下上游契约要求**每位**成员都有金额，漏填会写出让整个订阅接口 500 的数据；
- * - 金额/天数用 parseFloat/parseInt 解析时，"1e5" 会变成 1、"-50" 会被悄悄丢掉。
+ * 草稿打开时冻结 `expectedUpdatedAt` 版本，后台列表刷新不会悄悄替换它；只有用户显式重新加载，或
+ * 当前草稿基于同一版本执行单人续费并得到服务端确认后的新版本时，才推进草稿版本。
  */
 import type {
   CarpoolBillingCycle,
@@ -35,6 +33,8 @@ export interface DraftMember {
 }
 
 export interface Draft {
+  /** 打开编辑弹窗时冻结的订阅 updatedAt 版本；提交时原样作为 expectedUpdatedAt 发送。 */
+  expectedUpdatedAt: string;
   enabled: boolean;
   splitMode: CarpoolSplitMode;
   account: string;
@@ -91,9 +91,10 @@ export function newDraftMember(): DraftMember {
   };
 }
 
-/** 订阅视图 → 草稿。金额优先用成员实付人民币原值，没有才用订阅货币金额换算回人民币。 */
+/** 订阅视图 → 草稿（冻结打开时的 updatedAt 版本）。金额优先用成员实付人民币原值，没有才用订阅货币金额换算回人民币。 */
 export function toDraft(subscription: CarpoolSubscription, subToCny: (amount: number) => number): Draft {
   return {
+    expectedUpdatedAt: subscription.updatedAt,
     enabled: subscription.enabled,
     splitMode: subscription.splitMode,
     account: subscription.account ?? "",
@@ -126,6 +127,36 @@ function toDraftMember(member: CarpoolMember, subToCny: (amount: number) => numb
   };
 }
 
+/**
+ * 在弹窗内单人续费成功后同步草稿：更新该成员的到期日/状态，并仅当草稿仍停留在
+ * 本次续费请求所校验的版本时推进 `expectedUpdatedAt`，避免覆盖其他未保存改动或吞掉版本切换。
+ */
+export function applyRenewedMemberToDraft(
+  draft: Draft,
+  memberId: string,
+  result: { newExpiry: string | null; updatedAt: string | null },
+  requestExpectedUpdatedAt: string,
+): Draft {
+  const nextExpectedUpdatedAt =
+    result.updatedAt && draft.expectedUpdatedAt === requestExpectedUpdatedAt
+      ? result.updatedAt
+      : draft.expectedUpdatedAt;
+  return {
+    ...draft,
+    expectedUpdatedAt: nextExpectedUpdatedAt,
+    members: draft.members.map((member) =>
+      member.id === memberId
+        ? {
+            ...member,
+            expiryDate: result.newExpiry ?? member.expiryDate,
+            autoCalcExpiry: false,
+            status: "active",
+          }
+        : member,
+    ),
+  };
+}
+
 export type BuildPayloadResult =
   | { ok: true; payload: SaveCarpoolMembersInput }
   | { ok: false; message: string };
@@ -145,6 +176,10 @@ export function buildMembersPayload(
   draft: Draft,
   cnyToCurrency: (cny: number) => number,
 ): BuildPayloadResult {
+  const expectedUpdatedAt = draft.expectedUpdatedAt.trim();
+  if (!expectedUpdatedAt) {
+    return { ok: false, message: "编辑版本缺失，请刷新最新数据后重试" };
+  }
   if (draft.members.length > LIMITS.members) {
     return { ok: false, message: `一辆车最多 ${LIMITS.members} 位车友` };
   }
@@ -200,6 +235,7 @@ export function buildMembersPayload(
   return {
     ok: true,
     payload: {
+      expectedUpdatedAt,
       enabled: draft.enabled,
       splitMode: draft.splitMode,
       ...(draft.account.trim() ? { account: draft.account.trim().slice(0, LIMITS.account) } : {}),

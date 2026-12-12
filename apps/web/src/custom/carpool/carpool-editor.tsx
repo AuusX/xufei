@@ -4,7 +4,7 @@
  * 从 carpool-page.tsx 拆出以控制单文件长度。这里只管渲染与交互，草稿结构和保存前校验在
  * carpool-draft.ts，输入框上限与那边的 LIMITS 保持一致（后端 zod 和上游 costSharingSchema 会拒收超限值）。
  */
-import { Loader2, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { AlertTriangle, Loader2, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -34,6 +34,9 @@ export interface CarpoolEditorProps {
   currency: string;
   saving: boolean;
   removing: boolean;
+  conflictMessage?: string | null;
+  reloadingLatest?: boolean;
+  onReloadLatest?: () => void;
   cnyToCurrency: (cny: number) => number;
   onAccount: (account: string) => void;
   onCardLast4: (cardLast4: string) => void;
@@ -43,7 +46,7 @@ export interface CarpoolEditorProps {
   onRemoveMember: (memberKey: string) => void;
   onUpdateMember: (memberKey: string, patch: Partial<DraftMember>) => void;
   onRenewMember: (memberId: string) => void;
-  /** 正在续费的成员 id；只让那一行转圈，而不是整屏按钮一起变灰。 */
+  /** 正在续费的成员 id；只让那一行转圈，且续费进行中禁止并发保存。 */
   renewingMemberId: string | null;
   onRemoveFromPlan: () => void;
   onCancel: () => void;
@@ -51,9 +54,36 @@ export interface CarpoolEditorProps {
 }
 
 export function CarpoolEditor(props: CarpoolEditorProps) {
-  const { draft, currency, saving } = props;
+  const { draft, currency, saving, conflictMessage, reloadingLatest = false } = props;
+  const mutating = saving || props.renewingMemberId !== null || reloadingLatest;
+
   return (
     <div className="space-y-4">
+      {conflictMessage ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{conflictMessage}（当前未保存草稿已保留，点击「加载最新数据」后将用服务端最新版本覆盖草稿）</span>
+          </div>
+          {props.onReloadLatest ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 shrink-0 text-xs"
+              disabled={mutating}
+              onClick={props.onReloadLatest}
+            >
+              {reloadingLatest ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="mr-1 h-3.5 w-3.5" />}
+              加载最新数据
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>
           <Label className="text-xs">车辆信息 · gpt账号</Label>
@@ -96,7 +126,13 @@ export function CarpoolEditor(props: CarpoolEditorProps) {
                 <span className="text-xs font-medium text-muted-foreground">车友</span>
                 <div className="flex items-center gap-3">
                   {member.id ? (
-                    <Button variant="outline" size="sm" className="h-7 text-xs" disabled={renewing} onClick={() => { if (member.id) props.onRenewMember(member.id); }}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 text-xs"
+                      disabled={mutating}
+                      onClick={() => { if (member.id) props.onRenewMember(member.id); }}
+                    >
                       {renewing ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="mr-1 h-3.5 w-3.5" />} 续费
                     </Button>
                   ) : null}
@@ -105,6 +141,7 @@ export function CarpoolEditor(props: CarpoolEditorProps) {
                     size="icon"
                     aria-label="删除车友"
                     className="h-7 w-7"
+                    disabled={mutating}
                     onClick={() => {
                       // 和「续费」挨着，误点代价是整行资料没了——所以要二次确认。
                       if (window.confirm(`删除车友${member.name.trim() ? `「${member.name.trim()}」` : ""}？他的到期日、微信、金额都会一起删除。`)) {
@@ -207,16 +244,16 @@ export function CarpoolEditor(props: CarpoolEditorProps) {
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" disabled={draft.members.length >= LIMITS.members} onClick={props.onAddMember}>
+          <Button variant="outline" size="sm" disabled={draft.members.length >= LIMITS.members || mutating} onClick={props.onAddMember}>
             <Plus className="mr-1 h-4 w-4" /> 添加车友
           </Button>
-          <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-destructive" disabled={props.removing} onClick={props.onRemoveFromPlan}>
+          <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-destructive" disabled={props.removing || mutating} onClick={props.onRemoveFromPlan}>
             <Trash2 className="mr-1 h-4 w-4" /> 移出计划
           </Button>
         </div>
         <div className="flex items-center gap-2">
           <Button variant="ghost" size="sm" onClick={props.onCancel} disabled={saving}>取消</Button>
-          <Button size="sm" onClick={props.onSave} disabled={saving}>
+          <Button size="sm" onClick={props.onSave} disabled={mutating}>
             {saving ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : null}
             保存
           </Button>

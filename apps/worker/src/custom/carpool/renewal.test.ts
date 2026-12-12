@@ -29,8 +29,9 @@ describe("nextRenewalExpiry", () => {
     expect(nextRenewalExpiry("2026-06-01", "custom", 45, "2026-08-30")).toBe("2026-10-14");
   });
 
-  it("clamps month-end anchors instead of overflowing", () => {
+  it("clamps month-end anchors and restores 31st across multi-month jumps", () => {
     expect(nextRenewalExpiry("2026-01-31", "monthly", null, "2026-01-15")).toBe("2026-02-28");
+    expect(nextRenewalExpiry("2026-01-31", "monthly", null, "2026-03-01")).toBe("2026-03-31");
   });
 
   it("falls back to today's anchor when the member has no expiry yet", () => {

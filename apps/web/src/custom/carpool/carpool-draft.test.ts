@@ -1,10 +1,19 @@
-// 保存前校验是数据丢失的最后一道闸：以前姓名为空的车友会被静默丢弃、切「均摊」会清空金额、
-// "1e5" 会被 parseInt 截成 1。这些都在这里锁住。
+// 保存前校验与乐观锁版本冻结测试：确保草稿打开时冻结 updatedAt，不静默丢弃成员或覆写并发修改。
 import { describe, expect, it } from "vitest";
-import { buildMembersPayload, parseAmount, parseCount, toDraft, type Draft, type DraftMember } from "./carpool-draft";
+import {
+  applyRenewedMemberToDraft,
+  buildMembersPayload,
+  parseAmount,
+  parseCount,
+  toDraft,
+  type Draft,
+  type DraftMember,
+} from "./carpool-draft";
 import type { CarpoolSubscription } from "./api";
 
 const identity = (cny: number) => cny;
+const VERSION_1 = "2026-08-17T00:00:00.000Z";
+const VERSION_2 = "2026-08-17T00:05:00.000Z";
 
 function draftMember(patch: Partial<DraftMember> = {}): DraftMember {
   return {
@@ -26,7 +35,15 @@ function draftMember(patch: Partial<DraftMember> = {}): DraftMember {
 }
 
 function draft(patch: Partial<Draft> = {}): Draft {
-  return { enabled: true, splitMode: "custom", account: "", cardLast4: "", members: [draftMember()], ...patch };
+  return {
+    expectedUpdatedAt: VERSION_1,
+    enabled: true,
+    splitMode: "custom",
+    account: "",
+    cardLast4: "",
+    members: [draftMember()],
+    ...patch,
+  };
 }
 
 describe("parseAmount / parseCount", () => {
@@ -43,6 +60,16 @@ describe("parseAmount / parseCount", () => {
 });
 
 describe("buildMembersPayload", () => {
+  it("carries the frozen expectedUpdatedAt version and refuses missing version", () => {
+    const okResult = buildMembersPayload(draft({ expectedUpdatedAt: VERSION_1 }), identity);
+    expect(okResult.ok).toBe(true);
+    if (okResult.ok) expect(okResult.payload.expectedUpdatedAt).toBe(VERSION_1);
+
+    const missing = buildMembersPayload(draft({ expectedUpdatedAt: "   " }), identity);
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) expect(missing.message).toContain("版本");
+  });
+
   it("refuses to save a member with a blank name instead of dropping them", () => {
     const result = buildMembersPayload(draft({ members: [draftMember({ name: "  " })] }), identity);
     expect(result.ok).toBe(false);
@@ -101,8 +128,8 @@ describe("buildMembersPayload", () => {
   });
 });
 
-describe("toDraft", () => {
-  it("shows the effective expiry, not the stale raw one, when 自动计算到期 is on", () => {
+describe("toDraft & applyRenewedMemberToDraft", () => {
+  it("freezes subscription updatedAt and shows effective expiry when 自动计算到期 is on", () => {
     const subscription = {
       id: "s1",
       name: "ChatGPT",
@@ -111,6 +138,7 @@ describe("toDraft", () => {
       currency: "USD",
       status: "active",
       nextBillingDate: "2026-09-01",
+      updatedAt: VERSION_1,
       account: null,
       cardLast4: null,
       enabled: true,
@@ -138,6 +166,37 @@ describe("toDraft", () => {
       ],
     } satisfies CarpoolSubscription;
 
-    expect(toDraft(subscription, identity).members[0]?.expiryDate).toBe("2026-08-05");
+    const built = toDraft(subscription, identity);
+    expect(built.expectedUpdatedAt).toBe(VERSION_1);
+    expect(built.members[0]?.expiryDate).toBe("2026-08-05");
+  });
+
+  it("advances draft version on renew only when the draft still matches the verified request version", () => {
+    const current = draft({
+      expectedUpdatedAt: VERSION_1,
+      members: [
+        draftMember({ id: "m1", expiryDate: "2026-08-05", autoCalcExpiry: true, status: "expired" }),
+        draftMember({ key: "k2", id: "m2", name: "李四", wechat: "unsaved_wx" }),
+      ],
+    });
+
+    const synced = applyRenewedMemberToDraft(
+      current,
+      "m1",
+      { newExpiry: "2026-09-05", updatedAt: VERSION_2 },
+      VERSION_1,
+    );
+    expect(synced.expectedUpdatedAt).toBe(VERSION_2);
+    expect(synced.members[0]).toMatchObject({ expiryDate: "2026-09-05", autoCalcExpiry: false, status: "active" });
+    expect(synced.members[1]?.wechat).toBe("unsaved_wx");
+
+    // 若草稿版本已与请求校验的版本不一致，绝不悄悄替换 expectedUpdatedAt。
+    const staleSynced = applyRenewedMemberToDraft(
+      { ...current, expectedUpdatedAt: "2026-08-17T00:09:00.000Z" },
+      "m1",
+      { newExpiry: "2026-09-05", updatedAt: VERSION_2 },
+      VERSION_1,
+    );
+    expect(staleSynced.expectedUpdatedAt).toBe("2026-08-17T00:09:00.000Z");
   });
 });

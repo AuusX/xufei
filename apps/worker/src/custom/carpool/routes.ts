@@ -8,7 +8,7 @@
 import type { Hono } from "hono";
 import { z } from "zod";
 import { requireAuth } from "../../auth";
-import { errorResponse, readJson, requestLocale, successJson, type AppLocale } from "../../http";
+import { errorResponse, readJson, readOptionalJson, requestLocale, successJson, type AppLocale } from "../../http";
 import type { Env } from "../../types";
 import {
   addSubscriptionToPlan,
@@ -30,6 +30,7 @@ type AppBindings = { Bindings: Env; Variables: { locale: AppLocale } };
 
 const planNameSchema = z.object({ name: z.string().trim().min(1).max(60) }).strict();
 const addSubscriptionSchema = z.object({ subscriptionId: z.string().min(1).max(64) }).strict();
+const expectedUpdatedAtSchema = z.string().trim().min(1).max(64);
 
 const notificationConfigSchema = z
   .object({
@@ -72,6 +73,7 @@ const memberInputSchema = z
 
 const saveMembersSchema = z
   .object({
+    expectedUpdatedAt: expectedUpdatedAtSchema,
     enabled: z.boolean(),
     splitMode: z.enum(["equal", "custom"]),
     account: z.string().trim().max(200).optional(),
@@ -83,6 +85,12 @@ const saveMembersSchema = z
         const ids = members.flatMap((member) => (member.id ? [member.id] : []));
         return new Set(ids).size === ids.length;
       }, "车友 ID 重复"),
+  })
+  .strict();
+
+const renewMemberSchema = z
+  .object({
+    expectedUpdatedAt: expectedUpdatedAtSchema.optional(),
   })
   .strict();
 
@@ -103,7 +111,7 @@ export function registerCarpoolRoutes(app: Hono<AppBindings>): void {
     return successJson({ plan: await createCarpoolPlan(c.env, auth.user.id, name) });
   });
 
-  // 读取一个计划的详情（订阅视图 + 统计）。
+  // 读取一个计划的详情（订阅视图 + 统计，含订阅 updatedAt 版本）。
   app.get("/api/custom/carpool/plans/:planId", async (c) => {
     const auth = await requireAuth(c.req.raw, c.env);
     const planId = c.req.param("planId");
@@ -155,13 +163,13 @@ export function registerCarpoolRoutes(app: Hono<AppBindings>): void {
 
   // ---- 订阅（选择器 + 成员编辑） ----
 
-  // 列出「正在续费」(active) 的订阅，供加入计划时选择。
+  // 列出「正在续费」(active) 的订阅，供加入计划时选择（含订阅 updatedAt 版本）。
   app.get("/api/custom/carpool/subscriptions", async (c) => {
     const auth = await requireAuth(c.req.raw, c.env);
     return successJson({ subscriptions: await listActiveSubscriptions(c.env, auth.user.id) });
   });
 
-  // 覆盖式保存一条订阅的拼车成员；写入即与家庭共享同步。
+  // 覆盖式保存一条订阅的拼车成员；必须带 expectedUpdatedAt 防止覆盖并发修改。
   app.put("/api/custom/carpool/subscriptions/:id/members", async (c) => {
     const auth = await requireAuth(c.req.raw, c.env);
     const subscriptionId = c.req.param("id");
@@ -170,20 +178,33 @@ export function registerCarpoolRoutes(app: Hono<AppBindings>): void {
     const result = await saveCarpoolMembers(c.env, auth.user.id, subscriptionId, body);
     if (!result.ok) {
       if (result.reason === "not_found") return errorResponse(404, "Subscription not found", "NOT_FOUND");
+      if (result.reason === "conflict") {
+        return errorResponse(409, result.message, "CARPOOL_EDIT_CONFLICT", {
+          currentUpdatedAt: result.currentUpdatedAt,
+        });
+      }
       return errorResponse(400, result.message, "INVALID_PAYLOAD");
     }
-    return successJson({ ok: true });
+    return successJson({ ok: true, updatedAt: result.updatedAt });
   });
 
-  // 手动续费一个成员：到期日 +1 个扣费周期、清除提醒去重、置为使用中。
+  // 手动续费一个成员：到期日 +1 个扣费周期、清除提醒去重、置为使用中（不推进主订阅到期日）。
   app.post("/api/custom/carpool/subscriptions/:id/members/:memberId/renew", async (c) => {
     const auth = await requireAuth(c.req.raw, c.env);
     const subscriptionId = c.req.param("id");
     const memberId = c.req.param("memberId");
     if (!subscriptionId || !memberId) return errorResponse(400, "Missing id", "INVALID_PAYLOAD");
-    const result = await renewCarpoolMember(c.env, auth.user.id, subscriptionId, memberId);
-    if (!result.ok) return errorResponse(404, "Member not found", "NOT_FOUND");
-    return successJson({ ok: true, newExpiry: result.newExpiry });
+    const body = await readOptionalJson(c.req.raw, renewMemberSchema, requestLocale(c.req.raw));
+    const result = await renewCarpoolMember(c.env, auth.user.id, subscriptionId, memberId, body);
+    if (!result.ok) {
+      if (result.reason === "conflict") {
+        return errorResponse(409, result.message, "CARPOOL_EDIT_CONFLICT", {
+          currentUpdatedAt: result.currentUpdatedAt,
+        });
+      }
+      return errorResponse(404, "Member not found", "NOT_FOUND");
+    }
+    return successJson({ ok: true, newExpiry: result.newExpiry, updatedAt: result.updatedAt });
   });
 
   // ---- 拼车专属通知（webhook） ----

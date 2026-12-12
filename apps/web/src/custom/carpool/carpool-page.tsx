@@ -11,7 +11,7 @@
  *
  * 编辑弹窗的草稿结构与保存前校验在 carpool-draft.ts，表单渲染在 carpool-editor.tsx。
  */
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bell, Bot, CarFront, ChevronLeft, CreditCard, Loader2, Mail, MessageCircle, Plus, Trash2 } from "lucide-react";
 import { Header } from "@/components/header";
@@ -21,11 +21,19 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { toast } from "@/components/ui/sonner";
+import { invalidateSubscriptionCollections, subscriptionQueryKeys } from "@/hooks/subscription-query-cache";
 import { useExchangeRates } from "@/hooks/use-exchange-rates";
 import { NotificationDialog } from "@/custom/carpool/notification-dialog";
 import { CopyButton } from "@/custom/carpool/copy-button";
 import { CarpoolEditor } from "@/custom/carpool/carpool-editor";
-import { buildMembersPayload, newDraftMember, toDraft, type Draft, type DraftMember } from "@/custom/carpool/carpool-draft";
+import {
+  applyRenewedMemberToDraft,
+  buildMembersPayload,
+  newDraftMember,
+  toDraft,
+  type Draft,
+  type DraftMember,
+} from "@/custom/carpool/carpool-draft";
 import {
   addSubscriptionToPlan,
   createCarpoolPlan,
@@ -33,6 +41,7 @@ import {
   fetchCarpoolPlanDetail,
   fetchCarpoolPlans,
   fetchCarpoolSubscriptions,
+  isCarpoolConflictError,
   removeSubscriptionFromPlan,
   renewCarpoolMember,
   saveCarpoolMembers,
@@ -43,11 +52,19 @@ import {
 } from "@/custom/carpool/api";
 
 const PLANS_KEY = ["carpool", "plans"] as const;
+const PLAN_DETAILS_KEY = ["carpool", "plan"] as const;
 const ACTIVE_SUBS_KEY = ["carpool", "active-subscriptions"] as const;
 const planKey = (planId: string) => ["carpool", "plan", planId] as const;
 const CNY = "CNY";
+const DEFAULT_CONFLICT_MESSAGE = "该订阅已被其他页面或操作更新，请先加载最新数据后再保存";
 
 const STATUS_LABEL: Record<CarpoolMemberStatus, string> = { active: "使用中", paused: "暂停", expired: "已过期" };
+
+interface EditingSession {
+  subscriptionId: string;
+  name: string;
+  currency: string;
+}
 
 function round2(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
@@ -253,25 +270,40 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
   const planQuery = useQuery({ queryKey: planKey(planId), queryFn: () => fetchCarpoolPlanDetail(planId) });
   const activeSubsQuery = useQuery({ queryKey: ACTIVE_SUBS_KEY, queryFn: fetchCarpoolSubscriptions });
   const [subToAdd, setSubToAdd] = useState("");
-  const [editingSubId, setEditingSubId] = useState<string | null>(null);
+  // 打开弹窗时把订阅标识和草稿（含冻结的 expectedUpdatedAt）一起锁定，后台 refetch 绝不悄悄改写版本或丢失草稿。
+  const [editingSession, setEditingSession] = useState<EditingSession | null>(null);
+  const editingSubIdRef = useRef<string | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [conflictMessage, setConflictMessage] = useState<string | null>(null);
+  const [reloadingLatest, setReloadingLatest] = useState(false);
 
-  const invalidate = () => {
-    void queryClient.invalidateQueries({ queryKey: planKey(planId) });
+  const invalidateCarpool = () => {
+    void queryClient.invalidateQueries({ queryKey: PLAN_DETAILS_KEY });
     void queryClient.invalidateQueries({ queryKey: PLANS_KEY });
     void queryClient.invalidateQueries({ queryKey: ACTIVE_SUBS_KEY });
+  };
+  const invalidateRelatedSubscriptions = (subscriptionId: string) => {
+    void invalidateSubscriptionCollections(queryClient);
+    void queryClient.invalidateQueries({ queryKey: subscriptionQueryKeys.detail(subscriptionId) });
   };
   const onMutationError = (title: string) => (error: unknown) =>
     toast.error(title, { description: error instanceof Error ? error.message : "请重试" });
 
+  const closeEditor = () => {
+    editingSubIdRef.current = null;
+    setEditingSession(null);
+    setDraft(null);
+    setConflictMessage(null);
+  };
+
   const addMutation = useMutation({
     mutationFn: (subscriptionId: string) => addSubscriptionToPlan(planId, subscriptionId),
-    onSuccess: () => { invalidate(); setSubToAdd(""); },
+    onSuccess: () => { invalidateCarpool(); setSubToAdd(""); },
     onError: onMutationError("添加订阅失败"),
   });
   const removeMutation = useMutation({
     mutationFn: (subscriptionId: string) => removeSubscriptionFromPlan(planId, subscriptionId),
-    onSuccess: () => { invalidate(); setEditingSubId(null); setDraft(null); },
+    onSuccess: () => { invalidateCarpool(); closeEditor(); },
     onError: onMutationError("移除订阅失败"),
   });
   const deletePlanMutation = useMutation({
@@ -282,46 +314,117 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
   const saveMembersMutation = useMutation({
     mutationFn: (variables: { id: string; input: Parameters<typeof saveCarpoolMembers>[1] }) =>
       saveCarpoolMembers(variables.id, variables.input),
-    onSuccess: () => { invalidate(); setEditingSubId(null); setDraft(null); toast.success("已保存拼车信息"); },
-    onError: onMutationError("保存失败"),
+    onSuccess: (_result, variables) => {
+      invalidateCarpool();
+      invalidateRelatedSubscriptions(variables.id);
+      closeEditor();
+      toast.success("已保存拼车信息");
+    },
+    onError: (error: unknown, variables) => {
+      if (isCarpoolConflictError(error)) {
+        const message = error.message || DEFAULT_CONFLICT_MESSAGE;
+        setConflictMessage(message);
+        invalidateCarpool();
+        invalidateRelatedSubscriptions(variables.id);
+        toast.error("保存冲突", { description: message });
+        return;
+      }
+      onMutationError("保存失败")(error);
+    },
   });
   const renewMemberMutation = useMutation({
-    mutationFn: (variables: { subscriptionId: string; memberId: string }) => renewCarpoolMember(variables.subscriptionId, variables.memberId),
+    mutationFn: (variables: { subscriptionId: string; memberId: string; expectedUpdatedAt: string }) =>
+      renewCarpoolMember(variables.subscriptionId, variables.memberId, {
+        expectedUpdatedAt: variables.expectedUpdatedAt,
+      }),
     onSuccess: (result, variables) => {
-      invalidate();
-      // 同步更新打开中的草稿，避免丢失其他未保存改动。
-      setDraft((c) => (c ? { ...c, members: c.members.map((m) => (m.id === variables.memberId ? { ...m, expiryDate: result.newExpiry ?? m.expiryDate, autoCalcExpiry: false, status: "active" } : m)) } : c));
+      invalidateCarpool();
+      invalidateRelatedSubscriptions(variables.subscriptionId);
+      // 同步更新打开中的草稿（并按本次已校验版本推进 expectedUpdatedAt），避免丢失其他未保存改动。
+      if (editingSubIdRef.current === variables.subscriptionId) {
+        setConflictMessage(null);
+        setDraft((current) =>
+          current
+            ? applyRenewedMemberToDraft(current, variables.memberId, result, variables.expectedUpdatedAt)
+            : current,
+        );
+      }
       toast.success(result.newExpiry ? `已续费，新到期日 ${result.newExpiry}` : "已续费");
     },
-    onError: onMutationError("续费失败"),
+    onError: (error: unknown, variables) => {
+      if (isCarpoolConflictError(error)) {
+        const message = error.message || DEFAULT_CONFLICT_MESSAGE;
+        setConflictMessage(message);
+        invalidateCarpool();
+        invalidateRelatedSubscriptions(variables.subscriptionId);
+        toast.error("续费冲突", { description: message });
+        return;
+      }
+      onMutationError("续费失败")(error);
+    },
   });
-  // 只让正在续费的那一行转圈；用一个全局 isPending 会把同车其他车友的按钮一起变灰。
+  // 只让正在续费的那一行转圈；并同步在表单里阻止与保存并发提交。
   const renewingMemberId = renewMemberMutation.isPending ? renewMemberMutation.variables?.memberId ?? null : null;
 
   const startEditing = (subscription: CarpoolSubscription) => {
-    setEditingSubId(subscription.id);
+    editingSubIdRef.current = subscription.id;
+    setEditingSession({ subscriptionId: subscription.id, name: subscription.name, currency: subscription.currency });
     setDraft(toDraft(subscription, (amount) => convert(amount, subscription.currency, CNY)));
+    setConflictMessage(null);
   };
-  const closeEditor = () => { setEditingSubId(null); setDraft(null); };
+
+  const reloadLatest = async () => {
+    if (!editingSession || reloadingLatest) return;
+    setReloadingLatest(true);
+    try {
+      const latestPlan = await fetchCarpoolPlanDetail(planId);
+      if (latestPlan) {
+        queryClient.setQueryData(planKey(planId), latestPlan);
+      }
+      invalidateCarpool();
+      invalidateRelatedSubscriptions(editingSession.subscriptionId);
+      const latestSub = latestPlan?.subscriptions.find((item) => item.id === editingSession.subscriptionId) ?? null;
+      if (!latestSub) {
+        toast.error("无法加载最新数据", { description: "该订阅已从当前计划移除或已删除，当前草稿已保留供核对。" });
+        return;
+      }
+      setEditingSession({ subscriptionId: latestSub.id, name: latestSub.name, currency: latestSub.currency });
+      setDraft(toDraft(latestSub, (amount) => convert(amount, latestSub.currency, CNY)));
+      setConflictMessage(null);
+      toast.success("已加载最新数据");
+    } catch (error) {
+      toast.error("刷新失败", { description: error instanceof Error ? error.message : "请重试" });
+    } finally {
+      setReloadingLatest(false);
+    }
+  };
+
   const updateMember = (memberKey: string, patch: Partial<DraftMember>) =>
     setDraft((current) => (current ? { ...current, members: current.members.map((m) => (m.key === memberKey ? { ...m, ...patch } : m)) } : current));
 
-  const save = (subscription: CarpoolSubscription) => {
-    if (!draft) return;
-    // 校验放在这里而不是「静默丢掉不合格的成员」：以前姓名留空的车友会连同日期/微信/金额一起被悄悄
-    // 删掉，还提示「已保存」。
-    const built = buildMembersPayload(draft, (cny) => convert(cny, CNY, subscription.currency));
+  const save = () => {
+    if (!draft || !editingSession || saveMembersMutation.isPending || renewMemberMutation.isPending || reloadingLatest) return;
+    // 校验放在这里而不是「静默丢掉不合格的成员」；expectedUpdatedAt 来自冻结草稿，不被后台刷新覆盖。
+    const built = buildMembersPayload(draft, (cny) => convert(cny, CNY, editingSession.currency));
     if (!built.ok) {
       toast.error("还不能保存", { description: built.message });
       return;
     }
-    saveMembersMutation.mutate({ id: subscription.id, input: built.payload });
+    saveMembersMutation.mutate({ id: editingSession.subscriptionId, input: built.payload });
+  };
+
+  const renewMember = (memberId: string) => {
+    if (!draft || !editingSession || saveMembersMutation.isPending || renewMemberMutation.isPending || reloadingLatest) return;
+    renewMemberMutation.mutate({
+      subscriptionId: editingSession.subscriptionId,
+      memberId,
+      expectedUpdatedAt: draft.expectedUpdatedAt,
+    });
   };
 
   const plan = planQuery.data;
   const planSubIds = new Set((plan?.subscriptions ?? []).map((s) => s.id));
   const available = (activeSubsQuery.data ?? []).filter((s) => !planSubIds.has(s.id));
-  const editingSubscription = plan?.subscriptions.find((s) => s.id === editingSubId) ?? null;
 
   return (
     <>
@@ -399,19 +502,22 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
         </>
       )}
 
-      <Dialog open={editingSubId !== null} onOpenChange={(open) => { if (!open) closeEditor(); }}>
+      <Dialog open={editingSession !== null} onOpenChange={(open) => { if (!open) closeEditor(); }}>
         {/* explicit：编辑器里全是手输内容，误按 Esc / 点弹窗外面不能把整份草稿丢掉。 */}
         <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto" dismissMode="explicit">
           <DialogHeader>
-            <DialogTitle>管理拼车{editingSubscription ? ` · ${editingSubscription.name}` : ""}</DialogTitle>
+            <DialogTitle>管理拼车{editingSession ? ` · ${editingSession.name}` : ""}</DialogTitle>
           </DialogHeader>
-          {draft && editingSubscription ? (
+          {draft && editingSession ? (
             <CarpoolEditor
               draft={draft}
-              currency={editingSubscription.currency}
+              currency={editingSession.currency}
               saving={saveMembersMutation.isPending}
               removing={removeMutation.isPending}
-              cnyToCurrency={(cny) => round2(convert(cny, CNY, editingSubscription.currency))}
+              conflictMessage={conflictMessage}
+              reloadingLatest={reloadingLatest}
+              onReloadLatest={() => void reloadLatest()}
+              cnyToCurrency={(cny) => round2(convert(cny, CNY, editingSession.currency))}
               onAccount={(account) => setDraft((c) => (c ? { ...c, account } : c))}
               onCardLast4={(cardLast4) => setDraft((c) => (c ? { ...c, cardLast4 } : c))}
               onToggleEnabled={(enabled) => setDraft((c) => (c ? { ...c, enabled } : c))}
@@ -419,11 +525,15 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
               onAddMember={() => setDraft((c) => (c ? { ...c, members: [...c.members, newDraftMember()] } : c))}
               onRemoveMember={(memberKey) => setDraft((c) => (c ? { ...c, members: c.members.filter((m) => m.key !== memberKey) } : c))}
               onUpdateMember={updateMember}
-              onRenewMember={(memberId) => renewMemberMutation.mutate({ subscriptionId: editingSubscription.id, memberId })}
+              onRenewMember={renewMember}
               renewingMemberId={renewingMemberId}
-              onRemoveFromPlan={() => { if (window.confirm(`把「${editingSubscription.name}」移出本计划？订阅本身不会被删除。`)) removeMutation.mutate(editingSubscription.id); }}
+              onRemoveFromPlan={() => {
+                if (window.confirm(`把「${editingSession.name}」移出本计划？订阅本身不会被删除。`)) {
+                  removeMutation.mutate(editingSession.subscriptionId);
+                }
+              }}
               onCancel={closeEditor}
-              onSave={() => save(editingSubscription)}
+              onSave={save}
             />
           ) : null}
         </DialogContent>

@@ -44,6 +44,8 @@ export interface CarpoolSubscription {
   currency: string;
   status: string;
   nextBillingDate: string;
+  /** 服务端订阅更新时间，用作拼车编辑的乐观锁版本。 */
+  updatedAt: string;
   account: string | null;
   cardLast4: string | null;
   enabled: boolean;
@@ -89,6 +91,7 @@ export interface CarpoolMemberDraft {
 }
 
 export interface SaveCarpoolMembersInput {
+  expectedUpdatedAt: string;
   enabled: boolean;
   splitMode: CarpoolSplitMode;
   account?: string;
@@ -96,15 +99,39 @@ export interface SaveCarpoolMembersInput {
   members: CarpoolMemberDraft[];
 }
 
-function extractErrorMessage(payload: unknown): string | null {
-  if (!payload || typeof payload !== "object") return null;
+export class CarpoolApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string | null = null,
+    readonly details?: unknown,
+  ) {
+    super(message);
+    this.name = "CarpoolApiError";
+  }
+}
+
+export function isCarpoolConflictError(error: unknown): error is CarpoolApiError {
+  return error instanceof CarpoolApiError && error.status === 409;
+}
+
+function extractErrorInfo(payload: unknown): { message: string | null; code: string | null; details: unknown } {
+  if (!payload || typeof payload !== "object") return { message: null, code: null, details: undefined };
   const record = payload as Record<string, unknown>;
   const error = record["error"];
-  if (error && typeof error === "object" && "message" in error) {
-    const message = (error as Record<string, unknown>)["message"];
-    if (typeof message === "string") return message;
+  if (error && typeof error === "object") {
+    const errRecord = error as Record<string, unknown>;
+    return {
+      message: typeof errRecord["message"] === "string" ? errRecord["message"] : null,
+      code: typeof errRecord["code"] === "string" ? errRecord["code"] : null,
+      details: errRecord["details"],
+    };
   }
-  return typeof record["message"] === "string" ? record["message"] : null;
+  return {
+    message: typeof record["message"] === "string" ? record["message"] : null,
+    code: null,
+    details: undefined,
+  };
 }
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -116,7 +143,10 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   }
   const response = await fetch(url, { ...init, headers, credentials: "include" });
   const payload = (await response.json().catch(() => null)) as { data?: unknown } | null;
-  if (!response.ok) throw new Error(extractErrorMessage(payload) ?? response.statusText);
+  if (!response.ok) {
+    const info = extractErrorInfo(payload);
+    throw new CarpoolApiError(info.message ?? response.statusText, response.status, info.code, info.details);
+  }
   return (payload?.data ?? null) as T;
 }
 
@@ -181,21 +211,33 @@ export async function removeSubscriptionFromPlan(planId: string, subscriptionId:
   return data?.plan ?? null;
 }
 
-/** 覆盖式保存一条订阅的拼车成员。 */
-export async function saveCarpoolMembers(subscriptionId: string, input: SaveCarpoolMembersInput): Promise<void> {
-  await apiFetch<{ ok: boolean } | null>(
+/** 覆盖式保存一条订阅的拼车成员（携带乐观锁 expectedUpdatedAt）。 */
+export async function saveCarpoolMembers(
+  subscriptionId: string,
+  input: SaveCarpoolMembersInput,
+): Promise<{ updatedAt: string | null }> {
+  const data = await apiFetch<{ ok: boolean; updatedAt?: string } | null>(
     `/api/custom/carpool/subscriptions/${encodeURIComponent(subscriptionId)}/members`,
     { method: "PUT", body: JSON.stringify(input) },
   );
+  return { updatedAt: data?.updatedAt ?? null };
 }
 
-/** 手动续费一个成员：到期日 +1 个扣费周期、重置提醒；返回新的到期日。 */
-export async function renewCarpoolMember(subscriptionId: string, memberId: string): Promise<{ newExpiry: string | null }> {
-  const data = await apiFetch<{ ok: boolean; newExpiry: string | null } | null>(
+/** 手动续费一个成员：到期日 +1 个扣费周期、重置提醒；返回新的到期日与订阅版本。 */
+export async function renewCarpoolMember(
+  subscriptionId: string,
+  memberId: string,
+  options?: { expectedUpdatedAt?: string },
+): Promise<{ newExpiry: string | null; updatedAt: string | null }> {
+  const init: RequestInit = { method: "POST" };
+  if (options?.expectedUpdatedAt) {
+    init.body = JSON.stringify({ expectedUpdatedAt: options.expectedUpdatedAt });
+  }
+  const data = await apiFetch<{ ok: boolean; newExpiry: string | null; updatedAt?: string } | null>(
     `/api/custom/carpool/subscriptions/${encodeURIComponent(subscriptionId)}/members/${encodeURIComponent(memberId)}/renew`,
-    { method: "POST" },
+    init,
   );
-  return { newExpiry: data?.newExpiry ?? null };
+  return { newExpiry: data?.newExpiry ?? null, updatedAt: data?.updatedAt ?? null };
 }
 
 export interface CarpoolNotification {
