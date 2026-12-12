@@ -105,6 +105,7 @@ import { systemRestart, systemUpdate, systemUpdateStatus, systemVersion } from "
 import { errorResponse, HttpError, methodNotAllowed, requestLocale, requireSameOriginUnsafe, successJson, toResponse, type AppLocale } from "./http";
 import { serverText } from "./server-i18n";
 import type { Env } from "./types";
+import { registerAiCenterRoutes } from "./custom/ai-center/routes";
 import { registerCarpoolRoutes } from "./custom/carpool/routes";
 
 type AppBindings = {
@@ -135,8 +136,12 @@ const app = newAppRouter();
 app.use("*", async (context, next) => {
   // locale 必须在全局 middleware 设置，404/405/onError 这类未进入业务 handler 的响应也依赖它。
   context.set("locale", requestLocale(context.req.raw));
-  // CSRF 的同源检查只约束浏览器产品 API（含二次开发拼车 API）；Public API、Telegram、ICS 和 Cron 都有自己的 bearer/secret 边界。
-  if (context.req.path.startsWith("/api/app/") || context.req.path.startsWith("/api/custom/carpool/")) {
+  // CSRF 的同源检查只约束浏览器产品 API（含二次开发拼车与 AI 中心 API）；Public API、Telegram、ICS 和 Cron 都有自己的 bearer/secret 边界。
+  if (
+    context.req.path.startsWith("/api/app/")
+    || context.req.path.startsWith("/api/custom/carpool/")
+    || context.req.path.startsWith("/api/custom/ai-center/")
+  ) {
     requireSameOriginUnsafe(context.req.raw, context.get("locale"));
   }
   await next();
@@ -150,8 +155,9 @@ app.notFound((context) => {
   return errorResponse(404, serverText(locale, "common.notFound"), "NOT_FOUND");
 });
 
-// 二次开发：挂载拼车路由（/api/custom/carpool/*）。逻辑在 custom 目录，这里只登记入口。
+// 二次开发：挂载拼车路由（/api/custom/carpool/*）与 AI 中心路由（/api/custom/ai-center/*）。逻辑在 custom 目录，这里只登记入口。
 registerCarpoolRoutes(app);
+registerAiCenterRoutes(app);
 
 defineRoute(app, "/calendar/renewals.ics", {
   GET: (context) => calendarFeedIcs(context.req.raw, context.env),
@@ -410,9 +416,9 @@ export function workerProductRouteManifest(): RuntimeRouteManifestEntry[] {
     const method = route.method.toUpperCase();
     if (!isRouteMethod(method)) continue;
     const path = normalizeRuntimeRoutePath(route.path);
-    // 二次开发拼车路由（/api/custom/carpool/*）不进产品路由对等清单：该清单用于 Worker 与 Go 两套产品运行时对账，
-    // 自定义拼车接口只存在于 Worker 侧，收进来会被 check:route-parity 判成「Go 端缺失」。
-    if (path.startsWith("/api/custom/carpool/")) continue;
+    // 二次开发自定义路由（/api/custom/carpool/*、/api/custom/ai-center/*）不进产品路由对等清单：
+    // 该清单用于 Worker 与 Go 两套产品运行时对账，自定义接口只存在于 Worker 侧，收进来会被 check:route-parity 判成「Go 端缺失」。
+    if (path.startsWith("/api/custom/carpool/") || path.startsWith("/api/custom/ai-center/")) continue;
     const methods = methodsByPath.get(path) ?? new Set<RouteMethod>();
     methods.add(method);
     methodsByPath.set(path, methods);
