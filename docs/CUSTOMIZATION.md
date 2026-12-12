@@ -108,7 +108,7 @@ workflow 会把结果 push 到该审查分支。核对差异、补丁、配置�
   - `apps/web/src/components/header.tsx`：加一个导航项。
 - **保留客户端包体预算不放宽**：新增导航项不能破坏上游 `apps/web/scripts/check-client-bundle-budget.mjs` 压缩预算；本仓库通过 `patches/0004-client-lazy-loading.patch` 将 `SystemUpdateDialog` 与 `AddToCalendarDialog` 两个弹窗正文拆分为按需加载（配套新增 2 份 loader 单测及适配 4 份既有单测）来维持预算余量。
 - 生成补丁时须显式指定锁定上游基线 `"${UPSTREAM_COMMIT}"`（且全部目标文件含新增文件已跟踪或先 `git add -N`），切勿直接运行无基线 `git diff` 覆盖补丁：
-  `git diff "${UPSTREAM_COMMIT}" -- apps/web/src/App.tsx apps/web/src/components/header.tsx > patches/0001-register-carpool-nav.patch`（完整 5 份补丁的生成命令见 `patches/README.md`）。
+  `git diff "${UPSTREAM_COMMIT}" -- apps/web/src/App.tsx apps/web/src/components/header.tsx > patches/0001-register-carpool-nav.patch`（完整 6 份补丁的生成命令见 `patches/README.md`；其中 `0006-go-security.patch` 为临时安全补丁，上游已修复时须移除以免降级）。
 
 ---
 
@@ -139,6 +139,7 @@ workflow 会把结果 push 到该审查分支。核对差异、补丁、配置�
 | UI / i18n 守卫排除补丁 | `patches/0003-exempt-custom-dir-from-product-ui-guards.patch`（`check-form-field-layout.mjs`、`check-i18n-catalogs.mjs`） |
 | 客户端预算与弹窗按需加载补丁 | `patches/0004-client-lazy-loading.patch`（保留客户端包体预算，按需加载 `SystemUpdateDialog` 与 `AddToCalendarDialog` 两个弹窗正文；含 4 个新增正文/loader 单测文件与 4 份既有单测适配，共 10 个文件） |
 | 已过期订阅红色提示补丁 | `patches/0005-expired-subscription-colors.patch`（`subscription-status-badge.tsx`、`subscription-card.tsx` 及 `subscription-card.test.tsx`，恢复仅 `expired` 订阅的红色标签、相对日期提示与卡片边框） |
+| Docker 端 Go / `x/net` 临时安全补丁 | `patches/0006-go-security.patch`（`Dockerfile`、`apps/docker-server/go.mod`、`apps/docker-server/go.sum`，对齐 Go `1.27.5` 与 `golang.org/x/net v0.64.0`；上游已修复时须移除该临时补丁以免同步降级） |
 
 数据流：
 

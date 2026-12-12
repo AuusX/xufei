@@ -7,7 +7,7 @@
 二次开发的第一原则是**不改上游核心文件**，尽量用 `apps/worker/src/custom/`、`apps/web/src/custom/`
 这类独立目录 + wrapper/adapter 接入（见 `docs/CUSTOMIZATION.md`）。
 
-但有少数改动无法避免碰核心文件（例如前端路由与导航注册、Worker 路由挂载与 Cron 预算接入、自定义目录守卫豁免、保持客户端首屏/路由包体预算的弹窗按需加载拆分，以及已过期订阅红色视觉提示恢复）。这类改动被做成**最小补丁**集中存放在这里。
+但有少数改动无法避免碰核心文件（例如前端路由与导航注册、Worker 路由挂载与 Cron 预算接入、自定义目录守卫豁免、保持客户端首屏/路由包体预算的弹窗按需加载拆分、已过期订阅红色视觉提示恢复，以及上游发版前的 Docker 端 Go / `x/net` 临时安全升级）。这类改动被做成**最小补丁**集中存放在这里。
 
 ## 当前补丁清单
 
@@ -18,6 +18,7 @@
 | `0003-exempt-custom-dir-from-product-ui-guards.patch` | `apps/web/scripts/check-form-field-layout.mjs`、`scripts/check-i18n-catalogs.mjs` | 将 `apps/web/src/custom/` 豁免于产品表单布局与 Lingui catalog 守卫 |
 | `0004-client-lazy-loading.patch` | 弹窗外壳 2 个：`apps/web/src/components/add-to-calendar-dialog.tsx`、`apps/web/src/components/system-update-dialog.tsx`；<br>新增按需正文 2 个：`apps/web/src/components/add-to-calendar-dialog-content.tsx`、`apps/web/src/components/system-update-dialog-content.tsx`；<br>新增 loader 单测 2 个：`apps/web/src/components/add-to-calendar-dialog-loader.test.tsx`、`apps/web/src/components/system-update-dialog-loader.test.tsx`；<br>既有单测适配 4 个：`apps/web/src/components/add-to-calendar-dialog.test.tsx`、`apps/web/src/components/system-update-dialog.test.tsx`、`apps/web/src/components/header.test.tsx`、`apps/web/src/components/subscription-calendar-dialog-accessibility.test.tsx`（共 10 个文件） | 保留上游 `apps/web/scripts/check-client-bundle-budget.mjs` 压缩预算不放宽，将「系统更新」与「添加到日历」两个弹窗正文拆分按需加载（壳层、焦点与骨架屏同步渲染），并配套新增 2 份 loader 单测及适配 4 份既有单测 |
 | `0005-expired-subscription-colors.patch` | `apps/web/src/components/subscription-status-badge.tsx`、`apps/web/src/components/subscription-card.tsx`、`apps/web/src/components/subscription-card.test.tsx`（共 3 个文件） | 仅对已过期（`expired`）订阅恢复红色状态标签、相对日期提示与卡片边框（保持暂停/取消灰色、临期黄色及选中卡面高优先级不变），并更新对应单测断言 |
+| `0006-go-security.patch` | `Dockerfile`、`apps/docker-server/go.mod`、`apps/docker-server/go.sum`（共 3 个文件） | 临时将 Docker 端 Go builder 与模块版本对齐至 `1.27.5`（保留 `alpine3.24`）并将 `golang.org/x/net` 升级至 `v0.64.0`（连带必要传递依赖）以修复 `govulncheck` 安全告警；**上游已修复时须移除该临时补丁以免同步降级或冲突** |
 
 ## 同步时如何工作
 
@@ -90,9 +91,16 @@ git diff "${UPSTREAM_COMMIT}" -- \
   apps/web/src/components/subscription-card.tsx \
   apps/web/src/components/subscription-status-badge.tsx \
   > patches/0005-expired-subscription-colors.patch
+
+# 0006：Docker 端 Go 1.27.5 与 x/net v0.64.0 临时安全补丁（上游已修复时须移除该临时补丁，避免同步降级）
+git diff "${UPSTREAM_COMMIT}" -- \
+  Dockerfile \
+  apps/docker-server/go.mod \
+  apps/docker-server/go.sum \
+  > patches/0006-go-security.patch
 ```
 
-> 注意：补丁只应包含上游核心文件及其配套拆出的核心目录文件/单测；`apps/worker/src/custom/`、`apps/web/src/custom/` 等自定义目录靠 `.upstream-sync-keep` 保留，不要进补丁。更新后请通过离线同步回放（`pnpm check:deploy` 中的 `scripts/sync-renewlet-upstream-replay.test.mjs`）或将 5 份补丁按序应用到 `"${UPSTREAM_COMMIT}"` 核验还原结果与 `HEAD` 一致。
+> 注意：补丁只应包含上游核心文件及其配套拆出的核心目录文件/单测；`apps/worker/src/custom/`、`apps/web/src/custom/` 等自定义目录靠 `.upstream-sync-keep` 保留，不要进补丁。其中 `0006-go-security.patch` 为临时安全补丁，上游已包含 Go `1.27.5+` 与 `x/net v0.64.0+` 修复时务必先移除该补丁，以免重放时降级。更新后请通过离线同步回放（`pnpm check:deploy` 中的 `scripts/sync-renewlet-upstream-replay.test.mjs`）或将 6 份补丁按序应用到 `"${UPSTREAM_COMMIT}"` 核验还原结果与 `HEAD` 一致。
 
 ## 排查补丁冲突
 
