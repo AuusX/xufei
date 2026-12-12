@@ -18,7 +18,7 @@ import { addSubscriptionToPlan, createCarpoolPlan } from "../carpool/store";
 import { DEFAULT_AI_CENTER_PLATFORMS } from "./contract";
 import { ensureAiCenterSchema } from "./schema";
 import { getAiCenterState, saveAiCenterState } from "./store";
-import { openAiCenterTestDatabase } from "./test-support";
+import { BatchSelectD1Database, openAiCenterTestDatabase } from "./test-support";
 
 const USER_B = "usr_ai_center_second";
 
@@ -570,63 +570,98 @@ describe("ai-center store", () => {
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 
-  it("upgrades existing legacy test DB tables without FKs, prunes orphans, and enforces CASCADE afterwards", async () => {
+  it("runs only additive idempotent DDL on first and repeated initialization, preserves existing data, caches per DB, and retries after failure", async () => {
     const { db, env } = setup();
-    const subA = await seedSubscription(env, USER_A, "sub_legacy_a", { name: "Claude Pro" });
+    const subA = await seedSubscription(env, USER_A, "sub_init_a", { name: "Claude Pro" });
 
-    // 模拟早期测试库（无 FK 定义）及孤儿残留数据
-    db.exec(`
-      CREATE TABLE ai_center_state (
-        user_id TEXT PRIMARY KEY,
-        revision INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE TABLE ai_center_platform (
-        user_id TEXT NOT NULL,
-        id TEXT NOT NULL,
-        name TEXT NOT NULL,
-        pinned INTEGER NOT NULL DEFAULT 0,
-        sort_order INTEGER NOT NULL,
-        PRIMARY KEY (user_id, id)
-      );
-      CREATE TABLE ai_center_link (
-        user_id TEXT NOT NULL,
-        subscription_id TEXT NOT NULL,
-        platform_id TEXT NOT NULL,
-        alias TEXT,
-        email TEXT,
-        card_name TEXT,
-        card_last4 TEXT,
-        plan TEXT,
-        login_method TEXT,
-        usage TEXT,
-        account_status TEXT,
-        sort_order INTEGER NOT NULL,
-        PRIMARY KEY (user_id, subscription_id)
-      );
-    `);
-    db.prepare(
-      `INSERT INTO ai_center_state VALUES (?, 3, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z'),
-                                          ('ghost_user', 1, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z')`,
-    ).run(USER_A);
-    db.prepare(
-      `INSERT INTO ai_center_platform VALUES (?, 'claude', 'Claude', 1, 0),
-                                             ('ghost_user', 'claude', 'Claude', 0, 0)`,
-    ).run(USER_A);
-    db.prepare(
-      `INSERT INTO ai_center_link VALUES
-        (?, ?, 'claude', '主力', 'keep@example.invalid', NULL, '8821', NULL, NULL, NULL, 'normal', 0),
-        (?, 'ghost_sub', 'claude', '孤儿', 'orphan@example.invalid', NULL, NULL, NULL, NULL, NULL, NULL, 1)`,
-    ).run(USER_A, subA.id, USER_A);
+    const createObservedEnv = (options?: { failFirstBatch?: boolean }) => {
+      const backing = new BatchSelectD1Database(db);
+      const preparedSql: string[] = [];
+      let batchCalls = 0;
+      let shouldFail = options?.failFirstBatch ?? false;
+      const observedEnv: Env = {
+        ...env,
+        DB: {
+          prepare: (sql: string) => {
+            preparedSql.push(sql);
+            return backing.prepare(sql);
+          },
+          batch: async (statements: Parameters<BatchSelectD1Database["batch"]>[0]) => {
+            batchCalls += 1;
+            if (shouldFail) {
+              shouldFail = false;
+              throw new Error("transient D1 schema init failure");
+            }
+            return backing.batch(statements);
+          },
+        } as unknown as D1Database,
+      };
+      return {
+        observedEnv,
+        preparedSql,
+        getBatchCalls: () => batchCalls,
+      };
+    };
 
-    await ensureAiCenterSchema(env);
+    const assertAdditiveOnlyDdl = (sqlList: readonly string[]) => {
+      expect(sqlList).toHaveLength(6);
+      for (const sql of sqlList) {
+        expect(sql).toMatch(/^\s*CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\b/i);
+        expect(sql).not.toMatch(/\b(?:DROP|ALTER|RENAME|sqlite_master)\b/i);
+      }
+    };
 
-    // 有效数据保留，孤儿行已被清理，且外键检查通过
-    const upgraded = await getAiCenterState(env, USER_A);
-    expect(upgraded.revision).toBe(3);
-    expect(upgraded.platforms).toEqual([{ id: "claude", name: "Claude", pinned: true }]);
-    expect(upgraded.links).toEqual([
+    // 1. 首次初始化失败时清除 WeakMap 缓存，后续调用可重试且仅执行纯增量 DDL
+    const first = createObservedEnv({ failFirstBatch: true });
+    await expect(ensureAiCenterSchema(first.observedEnv)).rejects.toThrow("transient D1 schema init failure");
+    expect(first.getBatchCalls()).toBe(1);
+    assertAdditiveOnlyDdl(first.preparedSql);
+
+    first.preparedSql.length = 0;
+    await ensureAiCenterSchema(first.observedEnv);
+    expect(first.getBatchCalls()).toBe(2);
+    assertAdditiveOnlyDdl(first.preparedSql);
+
+    // 2. 同 D1Database 实例重复初始化命中 WeakMap 缓存，0 额外 SQL
+    first.preparedSql.length = 0;
+    await ensureAiCenterSchema(first.observedEnv);
+    expect(first.getBatchCalls()).toBe(2);
+    expect(first.preparedSql).toEqual([]);
+
+    // 3. 写入真实业务数据并验证所有索引与外键已就位
+    expect(
+      await saveAiCenterState(first.observedEnv, USER_A, {
+        revision: 0,
+        platforms: [
+          { id: "claude", name: "Claude", pinned: true },
+          { id: "chatgpt", name: "ChatGPT", pinned: false },
+        ],
+        links: [
+          {
+            subscriptionId: subA.id,
+            platformId: "claude",
+            alias: "主力",
+            email: "keep@example.invalid",
+            cardLast4: "8821",
+            accountStatus: "normal",
+          },
+        ],
+      }),
+    ).toEqual({ ok: true, revision: 1 });
+
+    // 4. 模拟冷启动 / 新的 D1Database 实例再次初始化：仅执行幂等 CREATE IF NOT EXISTS，不删表、不覆盖已有数据
+    const coldStart = createObservedEnv();
+    await ensureAiCenterSchema(coldStart.observedEnv);
+    expect(coldStart.getBatchCalls()).toBe(1);
+    assertAdditiveOnlyDdl(coldStart.preparedSql);
+
+    const preserved = await getAiCenterState(coldStart.observedEnv, USER_A);
+    expect(preserved.revision).toBe(1);
+    expect(preserved.platforms).toEqual([
+      { id: "claude", name: "Claude", pinned: true },
+      { id: "chatgpt", name: "ChatGPT", pinned: false },
+    ]);
+    expect(preserved.links).toEqual([
       {
         subscriptionId: subA.id,
         platformId: "claude",
@@ -636,13 +671,27 @@ describe("ai-center store", () => {
         accountStatus: "normal",
       },
     ]);
-    expect(db.prepare("SELECT COUNT(*) AS c FROM ai_center_state WHERE user_id = 'ghost_user'").get()).toEqual({ c: 0 });
-    expect(db.prepare("SELECT COUNT(*) AS c FROM ai_center_link WHERE subscription_id = 'ghost_sub'").get()).toEqual({ c: 0 });
-    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
-    // 升级后删除原订阅即可物理级联清理
-    db.prepare("DELETE FROM subscriptions WHERE id = ?").run(subA.id);
-    expect(db.prepare("SELECT COUNT(*) AS c FROM ai_center_link WHERE subscription_id = ?").get(subA.id)).toEqual({ c: 0 });
+    const indexNames = (
+      db
+        .prepare(
+          `SELECT name FROM sqlite_master
+           WHERE type = 'index' AND name LIKE 'idx_ai_center_%'
+           ORDER BY name`,
+        )
+        .all() as Array<{ name: string }>
+    ).map((row) => row.name);
+    expect(indexNames).toEqual([
+      "idx_ai_center_link_subscription",
+      "idx_ai_center_link_user_order",
+      "idx_ai_center_platform_user_order",
+    ]);
+
+    // 平台外键 ON DELETE CASCADE 有效且外键完整性正常
+    db.prepare("DELETE FROM ai_center_platform WHERE user_id = ? AND id = 'claude'").run(USER_A);
+    expect(db.prepare("SELECT COUNT(*) AS c FROM ai_center_link WHERE subscription_id = ?").get(subA.id)).toEqual({
+      c: 0,
+    });
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 
