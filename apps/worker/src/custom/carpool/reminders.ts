@@ -1,75 +1,68 @@
 /**
  * 拼车到期推送提醒（定时任务）+ 拼车专属 webhook 通知。
  *
- * 由 index.ts 的补丁在 Cron 阶段调用 `runCarpoolReminders(env)`。拼车通知**独立于系统订阅通知**：
- * 只走用户在拼车页面单独配置的一个 webhook。发送用自建发送器（不复用系统 sendWebhook，因为后者强制
- * 负载为 JSON）——JSON 模板走 JSON 替换并转义，纯文本模板原样替换，兼容 ntfy 等纯文本 webhook；
- * URL 走上游 `assertSafeOutboundUrl` 做 SSRF 校验。
+ * 由 `apps/worker/src/cron.ts` 在 `runCronTick` 中共享同一 `CronBudget` 调用。拼车通知**独立于系统订阅通知**：
+ * 只走用户在拼车页面单独配置的一个 webhook。JSON 模板走 JSON 替换并转义，纯文本模板原样替换，兼容 ntfy 等纯文本 webhook；
+ * URL 走上游 `assertSafeOutboundUrl` 做 SSRF 校验并纳入同一 `CronBudget` 外发预算。
  *
- * Cron 每分钟触发，但只在**用户本地时间 9 点**这一小时内真正干活（其余分钟一读设置就返回）；
- * 用 `carpool_member_meta.reminded_for` 对每个到期日去重，且**只有发送成功才记**——发送失败改为走
- * 冷却重试，避免 webhook 抖一下就把那条提醒永久吞掉。
+ * 调度与可靠性边界：
+ * - 维护模式（`RENEWLET_MAINTENANCE_MODE === "true"`）不调度、不外发、不写 D1；
+ * - 仅在用户本地 09:00–09:59 窗口内提醒，其余时间精确休眠到下一次本地 09:00；
+ * - 按用户公平轮转、每 tick 至多 1 批（<=20 人）、带租约与可恢复游标；
+ * - 外发前显式预留 D1 提交与外发预算，成功批次立即原子写回 `reminded_for` + 日志 + 游标，
+ *   失败仅记定时提醒失败日志并进入 30 分钟冷却，绝不写 `reminded_for`，也不受手动测试推送污染。
  *
  * 注意：`assertSafeOutboundUrl` 只在真正发送时 `import()`，避免测试加载 index.ts 时牵连（与 cloudflare:sockets 同理）。
  */
 import type { NotificationEmailMessage } from "@renewlet/shared/email-template";
+import { CronBudget, CronBudgetExceeded, CRON_SQL_LIMIT } from "../../cron-budget";
 import { DEFAULT_SERVER_I18N_LOCALE } from "../../server-i18n";
 import type { Env } from "../../types";
 import {
   appendCarpoolNotificationLog,
-  getCarpoolNotification,
-  lastNotificationFailedWithin,
+  buildCarpoolNotificationLogStatements,
+  getReminderFailureCooldownUntil,
   type CarpoolNotificationConfig,
 } from "./notification-store";
-import { ensureCarpoolSchema } from "./schema";
-import { listActiveSubscriptions, listPlannedSubscriptionIds, purgeOrphanCarpoolRows } from "./store";
-import { dateOnlyInZone, hourInZone, userTimezone } from "./time";
+import {
+  buildMarkRemindedBatchStatement,
+  CARPOOL_COMMIT_SQL_RESERVE,
+  CARPOOL_MIN_START_SQL,
+  CARPOOL_ORPHAN_CLEANUP_MIN_SQL,
+  carpoolCheckpointStatement,
+  carpoolClaimGuard,
+  claimCarpoolReminderAccount,
+  enqueueCarpoolReminderAccounts,
+  loadNextDueCarpoolBatch,
+  purgeBoundedOrphanCarpoolRows,
+  readClaimedUserContext,
+  releaseCarpoolClaim,
+  removeDisabledCarpoolProgress,
+  type CarpoolReminderProgress,
+  type DueCarpoolMember,
+} from "./reminder-progress";
+import { ensureCarpoolCronSchema } from "./schema";
+import { currentLocalHourEndUtc, dateOnlyInZone, hourInZone, nextLocalHourStartUtc, safeTimeZone } from "./time";
 
-/** 只在用户本地时间的这个整点推送：既避免半夜打扰，也把每分钟的全量扫描降到每天一小时。 */
+/** 只在用户本地时间的这个整点推送（09:00–09:59）。 */
 const REMIND_HOUR = 9;
-/** 发送失败后的冷却：期间不重试，冷却过后再试（失败不再记 reminded_for，所以不会丢提醒）。 */
+/** 发送失败后的冷却：期间不重试，冷却过后再试（失败不记 reminded_for，所以不会丢提醒）。 */
 const FAILURE_COOLDOWN_MS = 30 * 60_000;
-/** 单条消息最多带多少位车友，避免 body 过大被 ntfy/企业微信等拒收。 */
-const MAX_MEMBERS_PER_MESSAGE = 20;
+/** 外发前至少预留 2 次 DoH + 1 次 webhook 请求额度，避免只够做 DNS 却在真正外发前耗尽。 */
+const MIN_EXTERNAL_REQUESTS_FOR_WEBHOOK = 3;
 
-function overlayKey(subscriptionId: string, memberId: string): string {
-  return `${subscriptionId} ${memberId}`;
+export interface CarpoolCronTickOptions {
+  /** 无提醒可做时是否立即做限量孤儿行清理（carpoolFirst 让位给上游前传 false，由上游结束后再清理）。 */
+  allowIdleOrphanCleanup?: boolean;
 }
 
-/** 到期日与「今天」相差的天数（date-only）；负数=已过期。today 由调用方按用户时区算好。 */
-function daysBetween(today: string, expiry: string): number | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(expiry)) return null;
-  const target = new Date(`${expiry}T00:00:00Z`).getTime();
-  const base = new Date(`${today}T00:00:00Z`).getTime();
-  if (Number.isNaN(target) || Number.isNaN(base)) return null;
-  return Math.round((target - base) / 86_400_000);
+export interface CarpoolCronTickResult {
+  schemaReady: boolean;
+  didWork: boolean;
+  outcome: "maintenance" | "uninitialized" | "deferred" | "idle" | "processed" | "failed";
 }
 
-interface DueMember {
-  subId: string;
-  subName: string;
-  memberId: string;
-  memberName: string;
-  wechat: string | null;
-  email: string | null;
-  expiry: string;
-  days: number;
-}
-
-async function fetchRemindedMap(env: Env, userId: string): Promise<Map<string, string>> {
-  const rows = await env.DB.prepare(
-    `SELECT subscription_id, member_id, reminded_for FROM carpool_member_meta WHERE user_id = ? AND reminded_for IS NOT NULL`,
-  )
-    .bind(userId)
-    .all<{ subscription_id: string; member_id: string; reminded_for: string | null }>();
-  const map = new Map<string, string>();
-  for (const row of rows.results ?? []) {
-    if (row.reminded_for) map.set(overlayKey(row.subscription_id, row.member_id), row.reminded_for);
-  }
-  return map;
-}
-
-function buildMessage(due: DueMember[], now: Date): NotificationEmailMessage {
+function buildMessage(due: DueCarpoolMember[], now: Date): NotificationEmailMessage {
   const blocks = due.map((d) => {
     const when = d.days < 0 ? `已过期 ${-d.days} 天` : d.days === 0 ? "今天到期" : `${d.days} 天后到期`;
     const lines = [d.subName, `车友：${d.memberName}`];
@@ -103,7 +96,7 @@ function substituteJson(value: unknown, m: NotificationEmailMessage): unknown {
 }
 
 /** JSON 模板走 JSON 替换（自动转义多行正文），纯文本模板原样替换。 */
-function renderCarpoolPayload(template: string, m: NotificationEmailMessage): string {
+export function renderCarpoolPayload(template: string, m: NotificationEmailMessage): string {
   const tpl = template.trim();
   if (!tpl) return `${m.title}\n${m.content}\n${m.timestamp}`;
   try {
@@ -116,13 +109,18 @@ function renderCarpoolPayload(template: string, m: NotificationEmailMessage): st
 function parseHeaders(raw: string): Headers {
   const headers = new Headers();
   if (!raw.trim()) return headers;
-  let parsed: Record<string, unknown>;
+  let parsed: unknown;
   try {
-    parsed = JSON.parse(raw) as Record<string, unknown>;
+    parsed = JSON.parse(raw);
   } catch {
     throw new Error("请求头不是合法 JSON");
   }
-  for (const [key, value] of Object.entries(parsed)) headers.set(key, String(value));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("请求头不是合法 JSON");
+  }
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    headers.set(key, String(value));
+  }
   return headers;
 }
 
@@ -137,13 +135,17 @@ function collectSecrets(headers: Headers): string[] {
   return out;
 }
 
-/** 拼车专属 webhook 发送：支持纯文本或 JSON 负载。出站统一走上游 `sendNotificationRequest`（超时/SSRF/脱敏），不用裸 fetch。 */
-async function sendRawWebhook(config: CarpoolNotificationConfig, message: NotificationEmailMessage): Promise<void> {
+/** 拼车专属 webhook 发送：支持纯文本或 JSON 负载。出站统一走上游 `assertSafeOutboundUrl` 与 `sendNotificationRequest`（共享 `CronBudget`）。 */
+async function sendRawWebhook(
+  config: CarpoolNotificationConfig,
+  message: NotificationEmailMessage,
+  budget?: CronBudget,
+): Promise<void> {
   const [{ assertSafeOutboundUrl }, { sendNotificationRequest, requireNotificationHttpOk }] = await Promise.all([
     import("../../outbound-url-policy"),
     import("../../notification-http"),
   ]);
-  const url = await assertSafeOutboundUrl(config.webhookUrl, DEFAULT_SERVER_I18N_LOCALE);
+  const url = await assertSafeOutboundUrl(config.webhookUrl, DEFAULT_SERVER_I18N_LOCALE, undefined, budget);
 
   const headers = parseHeaders(config.webhookHeaders);
   // 请求头的值里也支持 {title}/{timestamp} 占位符（如 ntfy 的 Title 头）；不替换 {content}（多行会破坏请求头）。
@@ -159,117 +161,307 @@ async function sendRawWebhook(config: CarpoolNotificationConfig, message: Notifi
   if (method !== "GET") init.body = renderCarpoolPayload(config.webhookPayload, message);
 
   const secrets = collectSecrets(headers);
-  const response = await sendNotificationRequest(url, init, "Carpool", DEFAULT_SERVER_I18N_LOCALE, { secrets });
+  const response = await sendNotificationRequest(url, init, "Carpool", DEFAULT_SERVER_I18N_LOCALE, {
+    secrets,
+    ...(budget ? { budget } : {}),
+  });
   await requireNotificationHttpOk(response, "Carpool", DEFAULT_SERVER_I18N_LOCALE, { secrets });
 }
 
-/** 发送并记录日志（成功/失败原因）；失败会抛出，由调用方决定是否吞掉。 */
-async function sendCarpoolWebhook(
-  env: Env,
-  userId: string,
-  config: CarpoolNotificationConfig,
-  message: NotificationEmailMessage,
-  context: string,
-): Promise<void> {
+/**
+ * 供「测试」按钮调用：用给定配置发一条测试通知并记 `kind = 'test'` 日志（失败会抛错，由路由转成错误响应）。
+ * 发送成功但写日志异常时不伪造失败日志；测试日志永不污染定时提醒冷却窗与 `reminded_for`。
+ */
+export async function sendCarpoolTestNotification(env: Env, userId: string, config: CarpoolNotificationConfig): Promise<void> {
+  const message: NotificationEmailMessage = {
+    title: "拼车通知测试",
+    content: "这是一条来自「拼车」的测试通知。收到即说明 webhook 配置正确。",
+    timestamp: new Date().toISOString(),
+    hasPayload: false,
+    items: [],
+  };
+  let sendError: unknown = null;
   try {
     await sendRawWebhook(config, message);
-    await appendCarpoolNotificationLog(env, userId, true, null, context);
   } catch (error) {
-    await appendCarpoolNotificationLog(env, userId, false, error instanceof Error ? error.message : String(error), context);
-    throw error;
+    sendError = error;
   }
+  if (sendError !== null) {
+    await appendCarpoolNotificationLog(
+      env,
+      userId,
+      false,
+      sendError instanceof Error ? sendError.message : String(sendError),
+      "测试发送",
+      { kind: "test" },
+    );
+    throw sendError;
+  }
+  await appendCarpoolNotificationLog(env, userId, true, null, "测试发送", { kind: "test" });
 }
 
-/** 供「测试」按钮调用：用给定配置发一条测试通知并记日志（失败会抛错，由路由转成错误响应）。 */
-export async function sendCarpoolTestNotification(env: Env, userId: string, config: CarpoolNotificationConfig): Promise<void> {
-  await sendCarpoolWebhook(
-    env,
-    userId,
-    config,
-    {
-      title: "拼车通知测试",
-      content: "这是一条来自「拼车」的测试通知。收到即说明 webhook 配置正确。",
-      timestamp: new Date().toISOString(),
-      hasPayload: false,
-      items: [],
-    },
-    "测试发送",
-  );
+/** 决定本轮是否让拼车优先执行：偶数分钟上游优先、奇数分钟拼车优先，防止上游重任务长期占满额度饿死拼车。 */
+export function shouldPrioritizeCarpool(now: Date): boolean {
+  return Math.floor(now.getTime() / 60_000) % 2 === 1;
 }
 
-async function remindUser(env: Env, userId: string, now: Date): Promise<void> {
-  const config = await getCarpoolNotification(env, userId);
-  if (!config.enabled || !config.webhookUrl.trim()) return;
+async function processClaimedCarpoolUser(
+  progressEnv: Env,
+  businessEnv: Env,
+  claim: CarpoolReminderProgress,
+  now: Date,
+  budget: CronBudget,
+): Promise<"processed" | "deferred"> {
+  const nowIso = now.toISOString();
+  const ctx = await readClaimedUserContext(businessEnv, claim.user_id);
+  if (!ctx || ctx.userBanned || !ctx.config.enabled || !ctx.config.webhookUrl.trim()) {
+    await removeDisabledCarpoolProgress(progressEnv, claim);
+    return "processed";
+  }
 
-  // 时区 + 整点闸门放在所有重查询之前：cron 每分钟触发，但一天只需要跑一次。
-  const timezone = await userTimezone(env, userId);
-  if (hourInZone(now, timezone) !== REMIND_HOUR) return;
-  if (await lastNotificationFailedWithin(env, userId, now, FAILURE_COOLDOWN_MS)) return;
+  const timezone = safeTimeZone(ctx.timezone);
+  const hour = hourInZone(now, timezone);
+  const nextNineUtc = nextLocalHourStartUtc(now, timezone, REMIND_HOUR);
+  if (hour !== REMIND_HOUR) {
+    await progressEnv.DB.batch([
+      carpoolClaimGuard(progressEnv, claim, false),
+      carpoolCheckpointStatement(progressEnv, claim, {
+        state: "waiting_window",
+        localDate: "",
+        timeZone: timezone,
+        cursorSubId: "",
+        cursorMemberId: "",
+        cooldownUntilUtc: claim.cooldown_until_utc && claim.cooldown_until_utc > nowIso ? claim.cooldown_until_utc : null,
+        nextCheckAtUtc: nextNineUtc,
+        windowEndUtc: "",
+        updatedAt: nowIso,
+      }),
+    ]);
+    return "processed";
+  }
 
   const today = dateOnlyInZone(now, timezone);
-  const [subs, remindedMap, plannedIds] = await Promise.all([
-    listActiveSubscriptions(env, userId),
-    fetchRemindedMap(env, userId),
-    listPlannedSubscriptionIds(env, userId),
+  const windowEndUtc = currentLocalHourEndUtc(now, timezone, REMIND_HOUR);
+
+  // 检查 30 分钟失败冷却（仅看定时提醒失败，忽略手动测试推送）。
+  const progressCooldownUntil = claim.cooldown_until_utc && claim.cooldown_until_utc > nowIso ? claim.cooldown_until_utc : null;
+  const logCooldownUntil = progressCooldownUntil ?? await getReminderFailureCooldownUntil(businessEnv, claim.user_id, now, FAILURE_COOLDOWN_MS);
+  if (logCooldownUntil) {
+    const resumeInWindow = logCooldownUntil < windowEndUtc;
+    await progressEnv.DB.batch([
+      carpoolClaimGuard(progressEnv, claim, false),
+      carpoolCheckpointStatement(progressEnv, claim, {
+        state: "cooldown",
+        localDate: resumeInWindow && claim.local_date === today ? today : "",
+        timeZone: timezone,
+        cursorSubId: resumeInWindow && claim.local_date === today ? claim.cursor_sub_id : "",
+        cursorMemberId: resumeInWindow && claim.local_date === today ? claim.cursor_member_id : "",
+        cooldownUntilUtc: logCooldownUntil,
+        nextCheckAtUtc: resumeInWindow ? logCooldownUntil : nextNineUtc,
+        windowEndUtc,
+        updatedAt: nowIso,
+      }),
+    ]);
+    return "processed";
+  }
+
+  const samePass = claim.state === "active" && claim.local_date === today && claim.time_zone === timezone;
+  const startSubId = samePass ? claim.cursor_sub_id : "";
+  const startMemberId = samePass ? claim.cursor_member_id : "";
+  const loaded = await loadNextDueCarpoolBatch(businessEnv, claim.user_id, today, startSubId, startMemberId, budget);
+
+  if (loaded.batch.length === 0) {
+    await progressEnv.DB.batch([
+      carpoolClaimGuard(progressEnv, claim, false),
+      carpoolCheckpointStatement(progressEnv, claim, loaded.hasMore
+        ? {
+            state: "active",
+            localDate: today,
+            timeZone: timezone,
+            cursorSubId: loaded.nextCursorSubId,
+            cursorMemberId: loaded.nextCursorMemberId,
+            cooldownUntilUtc: null,
+            nextCheckAtUtc: null,
+            windowEndUtc,
+            updatedAt: nowIso,
+          }
+        : {
+            state: "settled",
+            localDate: today,
+            timeZone: timezone,
+            cursorSubId: "",
+            cursorMemberId: "",
+            cooldownUntilUtc: null,
+            nextCheckAtUtc: nextNineUtc,
+            windowEndUtc,
+            updatedAt: nowIso,
+          }),
+    ]);
+    return "processed";
+  }
+
+  // 外发前硬性预留 D1 原子提交与外发请求额度：不足时绝不外发，直接释放租约等下次触发。
+  budget.requireSql(CARPOOL_COMMIT_SQL_RESERVE);
+  budget.requireExternal(MIN_EXTERNAL_REQUESTS_FOR_WEBHOOK);
+
+  const context = `到期提醒 ${loaded.batch.length} 位车友`;
+  const message = buildMessage(loaded.batch, now);
+  let deliveryError: unknown = null;
+  try {
+    await sendRawWebhook(ctx.config, message, budget);
+  } catch (error) {
+    if (error instanceof CronBudgetExceeded) throw error;
+    deliveryError = error;
+  }
+
+  if (deliveryError !== null) {
+    const cooldownUntilUtc = new Date(now.getTime() + FAILURE_COOLDOWN_MS).toISOString();
+    const resumeInWindow = cooldownUntilUtc < windowEndUtc;
+    const errorMessage = deliveryError instanceof Error ? deliveryError.message : String(deliveryError);
+    await progressEnv.DB.batch([
+      carpoolClaimGuard(progressEnv, claim, true),
+      ...buildCarpoolNotificationLogStatements(progressEnv, claim.user_id, false, errorMessage, context, "reminder", now),
+      carpoolCheckpointStatement(progressEnv, claim, {
+        state: "cooldown",
+        localDate: resumeInWindow ? today : "",
+        timeZone: timezone,
+        cursorSubId: resumeInWindow ? startSubId : "",
+        cursorMemberId: resumeInWindow ? startMemberId : "",
+        cooldownUntilUtc,
+        nextCheckAtUtc: resumeInWindow ? cooldownUntilUtc : nextNineUtc,
+        windowEndUtc,
+        updatedAt: nowIso,
+      }),
+    ]);
+    return "processed";
+  }
+
+  // 成功发送后：守卫 + 批量乐观写 reminded_for + 日志 + 裁剪 + 游标在同一 D1 原子批次提交。
+  // 若 D1 失败则整批回滚，不会写假失败日志、不会写半套 reminded_for，也不会误标今日完成。
+  await progressEnv.DB.batch([
+    carpoolClaimGuard(progressEnv, claim, true),
+    buildMarkRemindedBatchStatement(progressEnv, claim.user_id, loaded.batch),
+    ...buildCarpoolNotificationLogStatements(progressEnv, claim.user_id, true, null, context, "reminder", now),
+    carpoolCheckpointStatement(progressEnv, claim, loaded.hasMore
+      ? {
+          state: "active",
+          localDate: today,
+          timeZone: timezone,
+          cursorSubId: loaded.nextCursorSubId,
+          cursorMemberId: loaded.nextCursorMemberId,
+          cooldownUntilUtc: null,
+          nextCheckAtUtc: null,
+          windowEndUtc,
+          updatedAt: nowIso,
+        }
+      : {
+          state: "settled",
+          localDate: today,
+          timeZone: timezone,
+          cursorSubId: "",
+          cursorMemberId: "",
+          cooldownUntilUtc: null,
+          nextCheckAtUtc: nextNineUtc,
+          windowEndUtc,
+          updatedAt: nowIso,
+        }),
   ]);
-
-  const due: DueMember[] = [];
-  for (const sub of subs) {
-    if (!plannedIds.has(sub.id)) continue; // 已移出拼车计划的车不再提醒（界面上已经找不到它了）
-    if (!sub.enabled) continue; // 车本身没开启拼车
-    for (const member of sub.members) {
-      if (member.status !== "active") continue; // 暂停/已过期是手动标记的「不在车上」
-      if (member.reminderDays < 0 || !member.effectiveExpiry) continue;
-      const days = daysBetween(today, member.effectiveExpiry);
-      if (days === null || days > member.reminderDays) continue; // 还没进入提醒窗口
-      if (remindedMap.get(overlayKey(sub.id, member.id)) === member.effectiveExpiry) continue; // 已提醒过该到期日
-      due.push({ subId: sub.id, subName: sub.name, memberId: member.id, memberName: member.name, wechat: member.wechat, email: member.email, expiry: member.effectiveExpiry, days });
-    }
-  }
-  if (due.length === 0) return;
-
-  // 分批发送：成功的那批才记 reminded_for。发送失败**不记**，等冷却过后重试，避免一次抖动就永久漏发。
-  const delivered: DueMember[] = [];
-  for (let index = 0; index < due.length; index += MAX_MEMBERS_PER_MESSAGE) {
-    const batch = due.slice(index, index + MAX_MEMBERS_PER_MESSAGE);
-    try {
-      await sendCarpoolWebhook(env, userId, config, buildMessage(batch, now), `到期提醒 ${batch.length} 位车友`);
-      delivered.push(...batch);
-    } catch {
-      break; // 失败原因已写入通知日志；剩下的留到下一轮
-    }
-  }
-  if (delivered.length === 0) return;
-
-  await env.DB.batch(
-    delivered.map((d) =>
-      env.DB.prepare(`UPDATE carpool_member_meta SET reminded_for = ? WHERE user_id = ? AND subscription_id = ? AND member_id = ?`).bind(
-        d.expiry,
-        userId,
-        d.subId,
-        d.memberId,
-      ),
-    ),
-  );
+  return "processed";
 }
 
-/** Cron 入口：为所有开启了拼车通知的用户发送到期推送。 */
-export async function runCarpoolReminders(env: Env): Promise<void> {
-  // 全新部署时拼车表还不存在（懒建表只在有人访问拼车页时跑过），这里先补上再查。
-  await ensureCarpoolSchema(env);
-  const now = new Date();
-  await purgeOrphanCarpoolRows(env);
-  const enabled = await env.DB.prepare(`SELECT user_id FROM carpool_notification WHERE enabled = 1`).all<{ user_id: string }>();
-
-  for (const { user_id: userId } of enabled.results ?? []) {
-    try {
-      await remindUser(env, userId, now);
-    } catch (error) {
-      console.error("carpool_reminder_failed", {
-        event: "carpool_reminder_failed",
-        userId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
+/** 在剩余预算充足时限量回收拼车孤儿行，失败隔离。 */
+export async function runCarpoolOrphanCleanupSafe(env: Env, budget: CronBudget): Promise<number> {
+  if (env.RENEWLET_MAINTENANCE_MODE === "true") return 0;
+  const progressEnv = { ...env, DB: budget.database(env.DB) };
+  try {
+    const schemaStatus = await ensureCarpoolCronSchema(env.DB, progressEnv, budget);
+    if (schemaStatus !== "ready") return 0;
+    if (CRON_SQL_LIMIT - budget.used.sql < CARPOOL_ORPHAN_CLEANUP_MIN_SQL) return 0;
+    return await purgeBoundedOrphanCarpoolRows(progressEnv);
+  } catch (error) {
+    if (error instanceof CronBudgetExceeded) return 0;
+    console.error("carpool_orphan_cleanup_failed", {
+      event: "carpool_orphan_cleanup_failed",
+      error: { name: error instanceof Error ? error.name : "Error" },
+    });
+    return 0;
   }
+}
+
+/**
+ * 拼车定时提醒单步调度（与上游 `runCronTick` 共享同一 `CronBudget`，失败隔离不向外抛错）。
+ */
+export async function runCarpoolReminderTickSafe(
+  env: Env,
+  now: Date,
+  budget: CronBudget,
+  options: CarpoolCronTickOptions = {},
+): Promise<CarpoolCronTickResult> {
+  if (env.RENEWLET_MAINTENANCE_MODE === "true") {
+    return { schemaReady: false, didWork: false, outcome: "maintenance" };
+  }
+  const progressEnv = { ...env, DB: budget.database(env.DB) };
+  // 业务读查询预留 2 条 SQL，确保异常/预算不足时的租约释放或空页 checkpoint 始终可提交。
+  const businessEnv = { ...env, DB: budget.database(env.DB, 2) };
+  let claim: CarpoolReminderProgress | null = null;
+  let schemaReady = false;
+  try {
+    const schemaStatus = await ensureCarpoolCronSchema(env.DB, progressEnv, budget);
+    if (schemaStatus === "uninitialized") {
+      return { schemaReady: false, didWork: false, outcome: "uninitialized" };
+    }
+    if (schemaStatus === "deferred") {
+      return { schemaReady: false, didWork: false, outcome: "deferred" };
+    }
+    schemaReady = true;
+
+    if (CRON_SQL_LIMIT - budget.used.sql < CARPOOL_MIN_START_SQL) {
+      return { schemaReady: true, didWork: false, outcome: "deferred" };
+    }
+
+    await enqueueCarpoolReminderAccounts(businessEnv, now);
+    claim = await claimCarpoolReminderAccount(businessEnv, now);
+    if (!claim) {
+      if (options.allowIdleOrphanCleanup) {
+        await runCarpoolOrphanCleanupSafe(env, budget);
+      }
+      return { schemaReady: true, didWork: false, outcome: "idle" };
+    }
+
+    const result = await processClaimedCarpoolUser(progressEnv, businessEnv, claim, now, budget);
+    if (result === "deferred") {
+      await releaseCarpoolClaim(progressEnv, claim);
+      claim = null;
+      return { schemaReady: true, didWork: false, outcome: "deferred" };
+    }
+    claim = null;
+    await runCarpoolOrphanCleanupSafe(env, budget);
+    return { schemaReady: true, didWork: true, outcome: "processed" };
+  } catch (error) {
+    if (claim) {
+      try {
+        await releaseCarpoolClaim(progressEnv, claim);
+      } catch {
+        // 租约释放失败时依靠 15 分钟 claim_until_utc 自动过期接管，不能掩盖主异常。
+      }
+    }
+    if (error instanceof CronBudgetExceeded) {
+      return { schemaReady, didWork: false, outcome: "deferred" };
+    }
+    console.error("carpool_reminder_failed", {
+      event: "carpool_reminder_failed",
+      phase: claim ? "remind" : "claim",
+      error: { name: error instanceof Error ? error.name : "Error" },
+    });
+    return { schemaReady, didWork: false, outcome: "failed" };
+  }
+}
+
+/** 兼容入口：执行一次有界拼车提醒 tick（支持外部传入 `now` 与共享 `CronBudget`）。 */
+export async function runCarpoolReminders(
+  env: Env,
+  now = new Date(),
+  budget = new CronBudget(),
+): Promise<CarpoolCronTickResult> {
+  return await runCarpoolReminderTickSafe(env, now, budget, { allowIdleOrphanCleanup: true });
 }

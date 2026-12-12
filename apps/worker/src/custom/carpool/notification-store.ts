@@ -16,6 +16,9 @@ export interface CarpoolNotificationConfig {
   webhookPayload: string;
 }
 
+/** 通知日志来源：区分定时提醒与手动测试推送，防止测试失败污染定时提醒冷却窗。 */
+export type CarpoolNotificationLogKind = "reminder" | "test";
+
 const DEFAULT_NOTIFICATION: CarpoolNotificationConfig = {
   enabled: false,
   webhookUrl: "",
@@ -23,6 +26,9 @@ const DEFAULT_NOTIFICATION: CarpoolNotificationConfig = {
   webhookHeaders: "",
   webhookPayload: "",
 };
+
+const MAX_LOG_ROWS_PER_USER = 30;
+const LEGACY_TEST_CONTEXT = "测试发送";
 
 /** 读取用户的拼车通知配置（无则返回默认）。 */
 export async function getCarpoolNotification(env: Env, userId: string): Promise<CarpoolNotificationConfig> {
@@ -72,6 +78,40 @@ export interface CarpoolNotificationLog {
   context: string | null;
 }
 
+/**
+ * 构造写入一条通知日志并裁剪到最近 30 条的 D1 语句（2 条 SQL）。
+ * 定时提醒可将其放进与 `reminded_for`、游标同批的原子 `DB.batch` 中，避免发送后半提交。
+ */
+export function buildCarpoolNotificationLogStatements(
+  env: Env,
+  userId: string,
+  ok: boolean,
+  error: string | null,
+  context: string | null,
+  kind: CarpoolNotificationLogKind = "reminder",
+  now: Date = new Date(),
+): [D1PreparedStatement, D1PreparedStatement] {
+  return [
+    env.DB.prepare(
+      `INSERT INTO carpool_notification_log (id, user_id, created_at, ok, error, context, kind) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      crypto.randomUUID(),
+      userId,
+      now.toISOString(),
+      ok ? 1 : 0,
+      error ? error.slice(0, 1000) : null,
+      context ? context.slice(0, 500) : null,
+      kind,
+    ),
+    // 只保留最近 30 条，避免日志无限增长。
+    env.DB.prepare(
+      `DELETE FROM carpool_notification_log WHERE user_id = ? AND id NOT IN (
+         SELECT id FROM carpool_notification_log WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?
+       )`,
+    ).bind(userId, userId, MAX_LOG_ROWS_PER_USER),
+  ];
+}
+
 /** 追加一条通知发送日志，并保留每用户最近 30 条。 */
 export async function appendCarpoolNotificationLog(
   env: Env,
@@ -79,33 +119,20 @@ export async function appendCarpoolNotificationLog(
   ok: boolean,
   error: string | null,
   context: string | null,
+  options: { kind?: CarpoolNotificationLogKind; now?: Date } = {},
 ): Promise<void> {
   await ensureCarpoolSchema(env);
-  await env.DB.batch([
-    env.DB.prepare(`INSERT INTO carpool_notification_log (id, user_id, created_at, ok, error, context) VALUES (?, ?, ?, ?, ?, ?)`).bind(
-      crypto.randomUUID(),
-      userId,
-      new Date().toISOString(),
-      ok ? 1 : 0,
-      error ? error.slice(0, 1000) : null,
-      context ? context.slice(0, 500) : null,
-    ),
-    // 只保留最近 30 条，避免日志无限增长。
-    env.DB.prepare(
-      `DELETE FROM carpool_notification_log WHERE user_id = ? AND id NOT IN (
-         SELECT id FROM carpool_notification_log WHERE user_id = ? ORDER BY created_at DESC LIMIT 30
-       )`,
-    ).bind(userId, userId),
-  ]);
+  const kind = options.kind ?? (context === LEGACY_TEST_CONTEXT ? "test" : "reminder");
+  await env.DB.batch(buildCarpoolNotificationLogStatements(env, userId, ok, error, context, kind, options.now ?? new Date()));
 }
 
 /** 读取用户最近的通知发送日志。 */
 export async function listCarpoolNotificationLog(env: Env, userId: string): Promise<CarpoolNotificationLog[]> {
   await ensureCarpoolSchema(env);
   const rows = await env.DB.prepare(
-    `SELECT id, created_at, ok, error, context FROM carpool_notification_log WHERE user_id = ? ORDER BY created_at DESC LIMIT 30`,
+    `SELECT id, created_at, ok, error, context FROM carpool_notification_log WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`,
   )
-    .bind(userId)
+    .bind(userId, MAX_LOG_ROWS_PER_USER)
     .all<{ id: string; created_at: string; ok: number; error: string | null; context: string | null }>();
   return (rows.results ?? []).map((row) => ({
     id: row.id,
@@ -117,18 +144,42 @@ export async function listCarpoolNotificationLog(env: Env, userId: string): Prom
 }
 
 /**
- * 上一次发送是否失败、失败多久了。
+ * 读取最近一条「定时提醒」日志的失败冷却截止时刻（若最近一次定时提醒成功或已过冷却返回 null）。
  *
- * 发送失败时不再记 reminded_for（否则那条到期提醒永久丢失），改为按这个冷却窗重试：
- * 只要最近一条日志是失败且在冷却窗内，就跳过本轮，避免 webhook 挂掉时每分钟重试轰炸。
+ * 严格忽略 `kind = 'test'`（以及旧表 `kind IS NULL` 且 `context = '测试发送'`）的手动测试记录，
+ * 避免用户在页面上测试错误 URL 时把定时提醒误锁进 30 分钟冷却，也避免测试成功掩盖定时失败。
  */
-export async function lastNotificationFailedWithin(env: Env, userId: string, now: Date, cooldownMs: number): Promise<boolean> {
+export async function getReminderFailureCooldownUntil(
+  env: Env,
+  userId: string,
+  now: Date,
+  cooldownMs: number,
+): Promise<string | null> {
   const row = await env.DB.prepare(
-    `SELECT ok, created_at FROM carpool_notification_log WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,
+    `SELECT ok, created_at
+     FROM carpool_notification_log
+     WHERE user_id = ?
+       AND COALESCE(kind, CASE WHEN context = ? THEN 'test' ELSE 'reminder' END) = 'reminder'
+     ORDER BY created_at DESC, id DESC
+     LIMIT 1`,
   )
-    .bind(userId)
+    .bind(userId, LEGACY_TEST_CONTEXT)
     .first<{ ok: number; created_at: string }>();
-  if (!row || row.ok === 1) return false;
-  const at = new Date(row.created_at).getTime();
-  return Number.isFinite(at) && now.getTime() - at < cooldownMs;
+  if (!row || row.ok === 1) return null;
+  const at = Date.parse(row.created_at);
+  if (!Number.isFinite(at)) return null;
+  const untilMs = at + cooldownMs;
+  return untilMs > now.getTime() ? new Date(untilMs).toISOString() : null;
+}
+
+/**
+ * 上一次定时提醒发送是否失败且仍在冷却窗内（忽略手动测试推送日志）。
+ */
+export async function lastNotificationFailedWithin(
+  env: Env,
+  userId: string,
+  now: Date,
+  cooldownMs: number,
+): Promise<boolean> {
+  return (await getReminderFailureCooldownUntil(env, userId, now, cooldownMs)) !== null;
 }
