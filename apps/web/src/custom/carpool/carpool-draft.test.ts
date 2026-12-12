@@ -406,4 +406,145 @@ describe("toDraft & applyRenewedMemberToDraft", () => {
     expect(blocked.ok).toBe(false);
     if (!blocked.ok) expect(blocked.message).toContain("付款金额");
   });
+
+  it("handles missing exchange rates safely: avoids fake CNY display, blocks non-zero edits, preserves untouched members, and allows zero/CNY", () => {
+    const subscription = {
+      id: "s_missing_rate",
+      name: "Unknown Currency Plan",
+      logo: null,
+      price: 30,
+      currency: "XYZ",
+      status: "active",
+      nextBillingDate: "2026-09-01",
+      updatedAt: VERSION_1,
+      account: null,
+      cardLast4: null,
+      enabled: true,
+      splitMode: "custom",
+      yourShare: null,
+      members: [
+        {
+          id: "m_xyz_null",
+          name: "Alice",
+          currency: "XYZ",
+          customAmount: 10.123456,
+          amount: 10.12,
+          joinDate: null,
+          expiryDate: null,
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: null,
+          reminderDays: -1,
+          wechat: "alice_old",
+          email: null,
+          amountCny: null,
+          monthlyAmountCny: null,
+          collectible: true,
+        },
+        {
+          id: "m_xyz_cny",
+          name: "Bob",
+          currency: "XYZ",
+          customAmount: 8.654321,
+          amount: 8.65,
+          joinDate: null,
+          expiryDate: null,
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: null,
+          reminderDays: -1,
+          wechat: null,
+          email: null,
+          amountCny: 60,
+          monthlyAmountCny: 60,
+          collectible: true,
+        },
+        {
+          id: "m_cny",
+          name: "Charlie",
+          currency: "CNY",
+          customAmount: 30,
+          amount: 30,
+          joinDate: null,
+          expiryDate: null,
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: null,
+          reminderDays: -1,
+          wechat: null,
+          email: null,
+          amountCny: null,
+          monthlyAmountCny: null,
+          collectible: true,
+        },
+      ],
+    } satisfies CarpoolSubscription;
+
+    const toCny = (amount: number, fromCurrency: string) =>
+      amount === 0 || fromCurrency === "CNY" ? amount : null;
+    const fromCny = (cny: number, targetCurrency: string) =>
+      cny === 0 || targetCurrency === "CNY" ? cny : null;
+
+    const builtDraft = toDraft(subscription, toCny);
+    // 缺少 XYZ 汇率时，未记录实付的成员必须留空，绝不生成虚假人民币数值
+    expect(builtDraft.members[0]?.amountCny).toBe("");
+    expect(builtDraft.members[0]?.initialAmountCny).toBe("");
+    expect(builtDraft.members[0]?.persistedCustomAmount).toBe(10.123456);
+    // 已有实付人民币与 CNY 同币种成员仍正常展示
+    expect(builtDraft.members[1]?.amountCny).toBe("60");
+    expect(builtDraft.members[2]?.amountCny).toBe("30");
+
+    // 1. 仅改联系人时允许保存，并保留原始精度与实付
+    const contactOnlyDraft: Draft = {
+      ...builtDraft,
+      members: builtDraft.members.map((m, idx) => (idx === 0 ? { ...m, wechat: "alice_new" } : m)),
+    };
+    const contactResult = buildMembersPayload(contactOnlyDraft, fromCny);
+    expect(contactResult.ok).toBe(true);
+    if (contactResult.ok) {
+      expect(contactResult.payload.members[0]).toMatchObject({ id: "m_xyz_null", wechat: "alice_new" });
+      expect("customAmount" in contactResult.payload.members[0]!).toBe(false);
+      expect("amountCny" in contactResult.payload.members[0]!).toBe(false);
+      expect("customAmount" in contactResult.payload.members[1]!).toBe(false);
+      expect("amountCny" in contactResult.payload.members[1]!).toBe(false);
+    }
+
+    // 2. 手填非零人民币修改缺汇率外币成员 -> 必须拦截并返回中文提示
+    const blockedDraft: Draft = {
+      ...builtDraft,
+      members: builtDraft.members.map((m, idx) =>
+        idx === 0 ? { ...m, amountCny: "80", amountEdited: true } : m,
+      ),
+    };
+    const blockedResult = buildMembersPayload(blockedDraft, fromCny);
+    expect(blockedResult.ok).toBe(false);
+    if (!blockedResult.ok) {
+      expect(blockedResult.message).toContain("Alice");
+      expect(blockedResult.message).toContain("XYZ");
+      expect(blockedResult.message).toContain("汇率");
+    }
+
+    // 3. 缺汇率外币成员改为 0、CNY 同币种成员改为非零值 -> 均不依赖汇率，允许保存
+    const zeroAndCnyDraft: Draft = {
+      ...builtDraft,
+      members: builtDraft.members.map((m, idx) => {
+        if (idx === 0) return { ...m, amountCny: "0", amountEdited: true };
+        if (idx === 2) return { ...m, amountCny: "45", amountEdited: true };
+        return m;
+      }),
+    };
+    const zeroAndCnyResult = buildMembersPayload(zeroAndCnyDraft, () => null);
+    expect(zeroAndCnyResult.ok).toBe(true);
+    if (zeroAndCnyResult.ok) {
+      expect(zeroAndCnyResult.payload.members[0]).toMatchObject({ id: "m_xyz_null", amountCny: 0, customAmount: 0 });
+      expect("customAmount" in zeroAndCnyResult.payload.members[1]!).toBe(false);
+      expect(zeroAndCnyResult.payload.members[2]).toMatchObject({ id: "m_cny", amountCny: 45, customAmount: 45 });
+    }
+  });
 });

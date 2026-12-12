@@ -697,4 +697,73 @@ describe("CarpoolPage draft version freeze, conflict preservation, and cache inv
     expect(screen.getByText("暂不可计算")).toBeInTheDocument();
     expect(screen.getByText(/缺少 EUR 汇率，外币月应收暂不可计算/)).toBeInTheDocument();
   });
+
+  it("blocks missing-rate non-zero edits in editor with Chinese warning, preserves draft/contact-only saves, and allows zero or CNY edits", async () => {
+    exchangeRatesState.rates = { USD: 1, CNY: 7.2 };
+    const baseMember = makeSubscription().members[0]!;
+    const missingRateSub = makeSubscription({
+      currency: "USD",
+      price: 30,
+      members: [
+        { ...baseMember, id: "m_xyz_null", name: "Alice", currency: "XYZ", customAmount: 10.123456, amount: 10.12, status: "active", wechat: "alice_old", amountCny: null, monthlyAmountCny: null, collectible: true },
+        { ...baseMember, id: "m_xyz_cny", name: "Bob", currency: "XYZ", customAmount: 8.654321, amount: 8.65, status: "active", wechat: null, amountCny: 60, monthlyAmountCny: 60, collectible: true },
+        { ...baseMember, id: "m_cny", name: "Charlie", currency: "CNY", customAmount: 30, amount: 30, status: "active", wechat: null, amountCny: 30, monthlyAmountCny: 30, collectible: true },
+      ],
+    });
+    apiMocks.fetchCarpoolPlanDetail.mockResolvedValue(makePlanDetail(missingRateSub));
+    apiMocks.fetchCarpoolSubscriptions.mockResolvedValue([missingRateSub]);
+
+    const { unmount } = await openPlanAndEditor();
+    const amountInputs = screen.getAllByPlaceholderText("¥ 0.00") as HTMLInputElement[];
+    // 缺汇率且无实付人民币时输入框必须留空，绝不按默认汇率 1 生成虚假人民币
+    expect(amountInputs[0]?.value).toBe("");
+    expect(amountInputs[1]?.value).toBe("60");
+    expect(screen.getByText("保持原值 10.123456 XYZ（缺少 CNY/XYZ 汇率，暂不折算人民币）")).toBeInTheDocument();
+    expect(screen.getByText("保持原值 8.654321 XYZ")).toBeInTheDocument();
+
+    // 未改金额仅改联系人 -> 允许保存并保留原始精度与实付
+    const wechatInputs = screen.getAllByPlaceholderText("微信号") as HTMLInputElement[];
+    fireEvent.change(wechatInputs[0]!, { target: { value: "alice_contact" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(apiMocks.saveCarpoolMembers).toHaveBeenCalledTimes(1));
+    const contactPayload = apiMocks.saveCarpoolMembers.mock.calls[0]?.[1] as { members: Array<Record<string, unknown>> };
+    expect(contactPayload.members[0]).toMatchObject({ id: "m_xyz_null", wechat: "alice_contact" });
+    expect(contactPayload.members[0]).not.toHaveProperty("customAmount");
+    expect(contactPayload.members[0]).not.toHaveProperty("amountCny");
+    expect(contactPayload.members[1]).not.toHaveProperty("customAmount");
+    expect(contactPayload.members[1]).not.toHaveProperty("amountCny");
+
+    // 重新打开：手填非零人民币 -> 无虚假反算预览，拦截提交并给中文提示且保留草稿
+    unmount();
+    apiMocks.saveCarpoolMembers.mockClear();
+    toastMocks.error.mockClear();
+    await openPlanAndEditor();
+    const nextAmountInputs = screen.getAllByPlaceholderText("¥ 0.00") as HTMLInputElement[];
+    const nextWechatInputs = screen.getAllByPlaceholderText("微信号") as HTMLInputElement[];
+    fireEvent.change(nextWechatInputs[0]!, { target: { value: "keep_draft_wx" } });
+    fireEvent.change(nextAmountInputs[0]!, { target: { value: "80" } });
+
+    expect(screen.getByText(/缺少 CNY\/XYZ 汇率，无法反算为 XYZ/)).toBeInTheDocument();
+    expect(screen.queryByText(/≈ .* XYZ/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(apiMocks.saveCarpoolMembers).not.toHaveBeenCalled();
+    expect(toastMocks.error).toHaveBeenCalledTimes(1);
+    const [toastTitle, toastOptions] = toastMocks.error.mock.calls[0] as [string, { description?: string }];
+    expect(toastTitle).toBe("还不能保存");
+    expect(toastOptions.description).toMatch(/Alice.*XYZ.*汇率/);
+    expect(nextAmountInputs[0]?.value).toBe("80");
+    expect(nextWechatInputs[0]?.value).toBe("keep_draft_wx");
+
+    // 改为 0 与编辑 CNY 同币种非零值均不依赖汇率，可正常保存
+    fireEvent.change(nextAmountInputs[0]!, { target: { value: "0" } });
+    fireEvent.change(nextAmountInputs[2]!, { target: { value: "45" } });
+    expect(screen.getByText("≈ 0.00 XYZ")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(apiMocks.saveCarpoolMembers).toHaveBeenCalledTimes(1));
+    const savedPayload = apiMocks.saveCarpoolMembers.mock.calls[0]?.[1] as { members: Array<Record<string, unknown>> };
+    expect(savedPayload.members[0]).toMatchObject({ id: "m_xyz_null", amountCny: 0, customAmount: 0, wechat: "keep_draft_wx" });
+    expect(savedPayload.members[1]).not.toHaveProperty("customAmount");
+    expect(savedPayload.members[2]).toMatchObject({ id: "m_cny", amountCny: 45, customAmount: 45 });
+  });
 });

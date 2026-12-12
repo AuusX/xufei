@@ -129,11 +129,12 @@ export function isMemberAmountEdited(
 /**
  * 订阅视图 → 草稿（冻结打开时的 updatedAt 版本）。
  * 金额优先展示成员实付人民币原值，没有才按成员币种（member.currency ?? sub.currency）折算回人民币仅作展示；
+ * 若对应币种缺少有效汇率，toCny 返回 null，输入框留空而不生成虚假人民币数值；
  * 未显式编辑金额时绝不把自动折算值回写为真实支付额，也不反向换汇覆盖家庭共享的六位精度金额。
  */
 export function toDraft(
   subscription: CarpoolSubscription,
-  toCny: (amount: number, fromCurrency: string) => number,
+  toCny: (amount: number, fromCurrency: string) => number | null,
 ): Draft {
   return {
     expectedUpdatedAt: subscription.updatedAt,
@@ -150,14 +151,16 @@ export function toDraft(
 function toDraftMember(
   member: CarpoolMember,
   subscriptionCurrency: string,
-  toCny: (amount: number, fromCurrency: string) => number,
+  toCny: (amount: number, fromCurrency: string) => number | null,
 ): DraftMember {
   const memberCurrency = member.currency ?? subscriptionCurrency;
-  const cny = member.amountCny != null
-    ? member.amountCny
-    : member.customAmount != null
-      ? round2(toCny(member.customAmount, memberCurrency))
-      : null;
+  let cny: number | null = null;
+  if (member.amountCny != null) {
+    cny = member.amountCny;
+  } else if (member.customAmount != null) {
+    const converted = toCny(member.customAmount, memberCurrency);
+    cny = converted !== null && Number.isFinite(converted) ? round2(converted) : null;
+  }
   const amountCnyText = cny != null ? String(cny) : "";
   return {
     key: member.id,
@@ -230,7 +233,7 @@ function memberLabel(member: DraftMember, index: number): string {
  */
 export function buildMembersPayload(
   draft: Draft,
-  cnyToCurrency: (cny: number, targetCurrency: string) => number,
+  cnyToCurrency: (cny: number, targetCurrency: string) => number | null,
 ): BuildPayloadResult {
   const expectedUpdatedAt = draft.expectedUpdatedAt.trim();
   if (!expectedUpdatedAt) {
@@ -261,9 +264,21 @@ export function buildMembersPayload(
       }
       if (amount !== null) {
         const targetCurrency = resolveMemberCurrency(member, draft.currency);
+        const converted =
+          amount === 0 || targetCurrency === "CNY"
+            ? amount
+            : cnyToCurrency(amount, targetCurrency);
+        if (converted === null || !Number.isFinite(converted) || converted < 0) {
+          return {
+            ok: false,
+            message: targetCurrency
+              ? `${memberLabel(member, index)}缺少 CNY/${targetCurrency} 有效汇率，无法将人民币金额换算为 ${targetCurrency}，请待汇率恢复后再修改金额`
+              : `${memberLabel(member, index)}缺少有效汇率，无法换算付款金额，请待汇率恢复后再修改金额`,
+          };
+        }
         amountPatch = {
           amountCny: amount,
-          customAmount: round2(cnyToCurrency(amount, targetCurrency)),
+          customAmount: round2(converted),
         };
       } else if (member.initialAmountCny !== undefined && member.persistedAmountCny != null) {
         amountPatch = { amountCny: null };

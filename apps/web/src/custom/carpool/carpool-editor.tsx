@@ -44,7 +44,7 @@ export interface CarpoolEditorProps {
   conflictMessage?: string | null;
   reloadingLatest?: boolean;
   onReloadLatest?: () => void;
-  cnyToCurrency: (cny: number, targetCurrency: string) => number;
+  cnyToCurrency: (cny: number, targetCurrency: string) => number | null;
   onAccount: (account: string) => void;
   onCardLast4: (cardLast4: string) => void;
   onToggleEnabled: (enabled: boolean) => void;
@@ -141,13 +141,25 @@ export function CarpoolEditor(props: CarpoolEditorProps) {
           const amountEdited = isMemberAmountEdited(member);
           const cny = parseAmount(member.amountCny);
           let preview = "";
+          let previewWarning = false;
           if (draft.splitMode === "custom") {
             if (!amountEdited && member.persistedCustomAmount !== undefined) {
               if (targetCurrency && (targetCurrency !== "CNY" || member.persistedAmountCny === null)) {
-                preview = `保持原值 ${member.persistedCustomAmount} ${targetCurrency}`;
+                const missingInitialCnyRate =
+                  member.initialAmountCny === "" && member.persistedCustomAmount !== 0 && targetCurrency !== "CNY";
+                preview = missingInitialCnyRate
+                  ? `保持原值 ${member.persistedCustomAmount} ${targetCurrency}（缺少 CNY/${targetCurrency} 汇率，暂不折算人民币）`
+                  : `保持原值 ${member.persistedCustomAmount} ${targetCurrency}`;
+                previewWarning = missingInitialCnyRate;
               }
             } else if (cny !== null && targetCurrency && targetCurrency !== "CNY") {
-              preview = `≈ ${formatMoney(props.cnyToCurrency(cny, targetCurrency), targetCurrency)}`;
+              const converted = cny === 0 ? 0 : props.cnyToCurrency(cny, targetCurrency);
+              if (converted === null || !Number.isFinite(converted)) {
+                preview = `缺少 CNY/${targetCurrency} 汇率，无法反算为 ${targetCurrency}（请待汇率恢复后再修改金额）`;
+                previewWarning = true;
+              } else {
+                preview = `≈ ${formatMoney(converted, targetCurrency)}`;
+              }
             }
           }
           const renewing = props.renewingMemberId !== null && props.renewingMemberId === member.id;
@@ -220,7 +232,15 @@ export function CarpoolEditor(props: CarpoolEditorProps) {
                       })
                     }
                   />
-                  {preview ? <div className="mt-0.5 text-[11px] text-muted-foreground">{preview}</div> : null}
+                  {preview ? (
+                    <div
+                      className={`mt-0.5 text-[11px] ${
+                        previewWarning ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"
+                      }`}
+                    >
+                      {preview}
+                    </div>
+                  ) : null}
                 </div>
                 <div>
                   <Label className="text-xs">扣费周期</Label>

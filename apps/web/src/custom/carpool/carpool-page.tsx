@@ -30,6 +30,7 @@ import {
   computeReceivableTotalCny,
   computeSubscriptionYourShare,
   round2,
+  tryConvertCurrency,
   type CarpoolCurrencyRates,
 } from "@/custom/carpool/carpool-amounts";
 import {
@@ -397,10 +398,10 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
   // 只让正在续费的那一行转圈；并同步在表单里阻止与保存并发提交。
   const renewingMemberId = renewMemberMutation.isPending ? renewMemberMutation.variables?.memberId ?? null : null;
 
-  const toCny = (amount: number, fromCurrency: string) =>
-    fromCurrency === CNY ? amount : convert(amount, fromCurrency, CNY);
-  const fromCny = (cny: number, targetCurrency: string) =>
-    targetCurrency === CNY ? cny : convert(cny, CNY, targetCurrency);
+  const toCny = (amount: number, fromCurrency: string): number | null =>
+    tryConvertCurrency(amount, fromCurrency, CNY, exchange);
+  const fromCny = (cny: number, targetCurrency: string): number | null =>
+    tryConvertCurrency(cny, CNY, targetCurrency, exchange);
 
   const startEditing = (subscription: CarpoolSubscription) => {
     editingSubIdRef.current = subscription.id;
@@ -560,7 +561,10 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
               conflictMessage={conflictMessage}
               reloadingLatest={reloadingLatest}
               onReloadLatest={() => void reloadLatest()}
-              cnyToCurrency={(cny, targetCurrency) => round2(fromCny(cny, targetCurrency))}
+              cnyToCurrency={(cny, targetCurrency) => {
+                const converted = fromCny(cny, targetCurrency);
+                return converted === null ? null : round2(converted);
+              }}
               onAccount={(account) => setDraft((c) => (c ? { ...c, account } : c))}
               onCardLast4={(cardLast4) => setDraft((c) => (c ? { ...c, cardLast4 } : c))}
               onToggleEnabled={(enabled) => setDraft((c) => (c ? { ...c, enabled } : c))}
