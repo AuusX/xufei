@@ -13,8 +13,8 @@ React 路由表 `apps/web/src/App.tsx` 和导航栏 `apps/web/src/components/hea
 
 ## 同步时如何工作
 
-`Sync Renewlet Upstream` 仅允许在**非 `main` 的审查分支**手动触发，并接受锁定的上游版本 `upstream_ref`（如 `v0.3.40`）与可选 `expected_sha` 校验。
-在把仓库镜像成目标上游版本、还原 `.github/workflows/`、写回并断言 `wrangler.jsonc` 保留字段（含 `main` 与 D1/R2/Queue/vars）之后，会执行：
+`Sync Renewlet Upstream` 仅允许在**审查分支**（`upstream-sync`、`upstream-sync/*`、`upgrade/*`、`sync/*`、`review/*`）手动触发，并直接拒绝 `main`、`dev`（亦触发 Cloudflare 部署）、`release/*` 与 Git tag；同时接受锁定的上游版本 `upstream_ref`（如 `v0.3.40`）与可选 `expected_sha` 校验。
+在把仓库镜像成目标上游版本、还原 `.github/workflows/`、以保留注释/格式的字段级 JSONC 补丁写回并断言 `wrangler.jsonc` 保留字段（含 `name`、`main` 与 D1/R2/Queue/vars）之后，会执行：
 
 ```bash
 for patch_file in patches/*.patch; do

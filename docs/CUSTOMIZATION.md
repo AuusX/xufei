@@ -41,12 +41,12 @@ git restore --source "${upstream_commit}" --staged --worktree -- ':/' "${exclude
 ## 3. 三层保护（本仓库已改造）
 
 ### Layer 1 — 排除层：`.upstream-sync-keep`
-清单里的路径（含整棵子目录与定制测试文件，如 `e2e/cloudflare-check/carpool.spec.ts`）在镜像时用 `git pathspec :(exclude)` 跳过，**永不被上游覆盖/删除**。
+清单里的路径（含整棵子目录与定制测试文件，如 `e2e/cloudflare-check/carpool.spec.ts`、`scripts/sync-renewlet-upstream-replay.test.mjs`）在镜像时用 `git pathspec :(exclude)` 跳过，**永不被上游覆盖/删除**。
 新增自定义目录或独立定制测试文件时，务必同步登记到这个文件。
 
-### Layer 2 — Cloudflare 配置字段级保留
+### Layer 2 — Cloudflare 配置字段级保留（保留 JSONC 注释与格式）
 `wrangler.jsonc` **不**放进排除清单（否则收不到上游对兼容日期 / `upload_source_maps` / `alias` / `observability` / `assets` 等改进），
-而是由 workflow 在镜像后**把你的这些字段写回并做一致性断言**：
+而是由 workflow 在镜像后通过 **纯 Node JSONC span 补丁** 只替换值发生变化的字段或追加缺失的自定义键，**完整保留上游注释、空行与行内数组格式**（重复同步同一 tag 不会产生纯格式 diff），并在写回后重新解析校验一致性：
 
 - `name`（Worker 名）
 - `main`（Worker 入口；同步前后均断言非空且与原配置一致，防止被上游入口变更静默覆盖）
@@ -66,15 +66,15 @@ git restore --source "${upstream_commit}" --staged --worktree -- ':/' "${exclude
 
 ## 4. 一次上游同步会发生什么（锁定版本 + 审查分支）
 
-1. 在 GitHub Actions 选择**非生产审查分支**（如 `upstream-sync` 或 `upgrade/renewlet-vX.Y.Z`）手动触发 `Sync Renewlet Upstream`。
-   - **生产分支保护**：如果在 `main` 上触发，workflow 会立即报错退出，禁止直接写回生产分支。
+1. 在 GitHub Actions 选择**专用审查分支**（允许 `upstream-sync`、`upstream-sync/*`、`upgrade/*`、`sync/*`、`review/*`）手动触发 `Sync Renewlet Upstream`。
+   - **部署分支与 Tag 保护**：如果在 `main`、`dev`（同样会触发 `.github/workflows/cloudflare-worker.yml` 部署）、`release/*`、任意 Git tag（`refs/tags/*`）或非审查分支上触发，workflow 会立即报错退出，禁止直接写回部署分支或发布标记。
    - **锁定版本与 SHA 核对**：填写目标上游版本 `upstream_ref`（如 `v0.3.40`），建议同时填写 40 位完整 `expected_sha`；解析出的 commit SHA 不匹配时立即中止。
-2. 备份 `.github/workflows/`，读取并校验 `wrangler.jsonc` 的保留字段（含 `main` 与非占位 D1 `database_id`）。
+2. 备份 `.github/workflows/`，读取并校验 `wrangler.jsonc` 的保留字段（含 `name`、`main` 与非占位 D1 `database_id`）。
 3. `git fetch --no-tags upstream "${upstream_ref}"` 并校验 commit SHA。
 4. 镜像目标上游版本的文件树，但用 `:(exclude)` 跳过 `.upstream-sync-keep` 里的全部路径。
-5. 还原 `.github/workflows/`、写回并断言 `wrangler.jsonc` 保留字段。
+5. 还原 `.github/workflows/`、以**保留注释和格式的 JSONC 字段级补丁**写回并断言 `wrangler.jsonc` 保留字段（重复同步同一 tag 零 diff 幂等退出）。
 6. 按序重新应用 `patches/*.patch`（任一失败即中止，不 commit、不 push）。
-7. commit 并 push 到当前审查分支；经差异审查与校验后再通过 PR 合并到 `main` 触发部署。
+7. commit 并 push 到当前审查分支；经差异审查与校验（含 `pnpm check:deploy` 中的离线同步回放测试 `scripts/sync-renewlet-upstream-replay.test.mjs`）后再通过 PR 合并到 `main` 触发部署。
 
 ### 标准审核式同步流程
 

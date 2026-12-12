@@ -32,7 +32,7 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ github.ref_name }}
+          ref: ${{ github.ref }}
 
       - name: Sync upstream tree
         shell: bash
@@ -42,16 +42,42 @@ jobs:
         run: |
           set -euo pipefail
 
+          ref_full="${GITHUB_REF:-}"
+          ref_type="${GITHUB_REF_TYPE:-}"
           target_branch="${GITHUB_REF_NAME:-}"
+          if [ -z "${target_branch}" ] && [[ "${ref_full}" == refs/heads/* ]]; then
+            target_branch="${ref_full#refs/heads/}"
+          fi
+          # 禁止在 Git tag 或非分支引用上运行同步，避免误推或污染发布标记。
+          if [ "${ref_type}" = "tag" ] || [[ "${ref_full}" == refs/tags/* ]]; then
+            echo "::error title=Sync on tag blocked::Sync Renewlet Upstream cannot run on a Git tag ('${ref_full:-${target_branch}}'). Run it on a review branch (e.g. 'upstream-sync' or 'upgrade/renewlet-vX.Y.Z')."
+            exit 1
+          fi
+          if [ -n "${ref_type}" ] && [ "${ref_type}" != "branch" ]; then
+            echo "::error title=Non-branch ref blocked::Sync Renewlet Upstream requires GITHUB_REF_TYPE=branch (got '${ref_type}')."
+            exit 1
+          fi
+          if [ -n "${ref_full}" ] && [[ "${ref_full}" != refs/heads/* ]]; then
+            echo "::error title=Non-branch ref blocked::Sync Renewlet Upstream must run on a branch ref under refs/heads/* (got '${ref_full}')."
+            exit 1
+          fi
           if [ -z "${target_branch}" ]; then
             echo "::error::Could not determine target branch from GITHUB_REF_NAME."
             exit 1
           fi
-          # 禁止直接在生产分支运行同步：先在审查分支同步并验证，再通过 PR 合并到 main。
-          if [ "${GITHUB_REF:-}" = "refs/heads/main" ] || [ "${target_branch}" = "main" ]; then
-            echo "::error title=Direct sync on main blocked::Do not run Sync Renewlet Upstream directly on production branch 'main'. Run it on a review branch (e.g. 'upstream-sync' or 'upgrade/renewlet-vX.Y.Z') and open a PR into main."
-            exit 1
-          fi
+          # 禁止直接在会触发部署或发布的分支（main、dev、release/*）运行同步；仅允许审查分支。
+          case "${target_branch}" in
+            main|dev|release/*)
+              echo "::error title=Direct sync on deployment branch blocked::Do not run Sync Renewlet Upstream directly on '${target_branch}' (main, dev, and release/* trigger deployment or release workflows). Run it on a review branch (e.g. 'upstream-sync' or 'upgrade/renewlet-vX.Y.Z') and open a PR."
+              exit 1
+              ;;
+            upstream-sync|upstream-sync/*|upgrade/*|sync/*|review/*)
+              ;;
+            *)
+              echo "::error title=Non-review branch blocked::Sync Renewlet Upstream is restricted to review branches (upstream-sync, upstream-sync/*, upgrade/*, sync/*, review/*); got '${target_branch}'."
+              exit 1
+              ;;
+          esac
 
           upstream_ref_input="$(printf '%s' "${UPSTREAM_REF:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
           expected_sha_input="$(printf '%s' "${EXPECTED_SHA:-}" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
@@ -113,7 +139,7 @@ jobs:
               }
               if (char === "/" && next === "/") {
                 while (index < input.length && input[index] !== "\n") index += 1;
-                output += "\n";
+                if (index < input.length) output += "\n";
                 continue;
               }
               if (char === "/" && next === "*") {
@@ -148,6 +174,9 @@ jobs:
           }
 
           const config = JSON.parse(stripJsoncComments(readFileSync("wrangler.jsonc", "utf8")));
+          if (typeof config.name !== "string" || config.name.trim().length === 0) {
+            throw new Error("wrangler.jsonc must contain a non-empty Worker name.");
+          }
           if (typeof config.main !== "string" || config.main.trim().length === 0) {
             throw new Error("wrangler.jsonc must contain a non-empty main entry.");
           }
@@ -173,7 +202,8 @@ jobs:
           );
           NODE
 
-          git remote add upstream https://github.com/zhiyingzzhou/renewlet.git 2>/dev/null || git remote set-url upstream https://github.com/zhiyingzzhou/renewlet.git
+          upstream_url="${UPSTREAM_REPO_URL:-https://github.com/zhiyingzzhou/renewlet.git}"
+          git remote add upstream "${upstream_url}" 2>/dev/null || git remote set-url upstream "${upstream_url}"
           git fetch --no-tags upstream "${upstream_ref_input}"
           upstream_commit="$(git rev-parse --verify "FETCH_HEAD^{commit}")"
           if [ -n "${expected_sha_input}" ] && [ "${upstream_commit}" != "${expected_sha_input}" ]; then
@@ -207,100 +237,303 @@ jobs:
           PRESERVE_PATH="${preserve_path}" node <<'NODE'
           const { readFileSync, writeFileSync } = require("node:fs");
 
-          function stripJsoncComments(input) {
-            let output = "";
-            let inString = false;
-            let quote = "";
-            let escaped = false;
-            for (let index = 0; index < input.length; index += 1) {
-              const char = input[index];
-              const next = input[index + 1];
-              if (inString) {
-                output += char;
-                if (escaped) escaped = false;
-                else if (char === "\\") escaped = true;
-                else if (char === quote) {
-                  inString = false;
-                  quote = "";
+          function parseJsoncAst(source) {
+            let pos = 0;
+            function skipTrivia() {
+              while (pos < source.length) {
+                const ch = source[pos];
+                const next = source[pos + 1];
+                if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+                  pos += 1;
+                } else if (ch === "/" && next === "/") {
+                  pos += 2;
+                  while (pos < source.length && source[pos] !== "\n") pos += 1;
+                } else if (ch === "/" && next === "*") {
+                  pos += 2;
+                  while (pos < source.length && !(source[pos] === "*" && source[pos + 1] === "/")) pos += 1;
+                  if (pos >= source.length) throw new Error("Unterminated block comment in wrangler.jsonc");
+                  pos += 2;
+                } else {
+                  break;
                 }
-                continue;
               }
-              if (char === "\"" || char === "'") {
-                inString = true;
-                quote = char;
-                output += char;
-                continue;
-              }
-              if (char === "/" && next === "/") {
-                while (index < input.length && input[index] !== "\n") index += 1;
-                output += "\n";
-                continue;
-              }
-              if (char === "/" && next === "*") {
-                index += 2;
-                while (index < input.length && !(input[index] === "*" && input[index + 1] === "/")) index += 1;
-                index += 1;
-                continue;
-              }
-              output += char;
             }
-            return output;
+            function parseString() {
+              const start = pos;
+              pos += 1;
+              while (pos < source.length) {
+                const ch = source[pos];
+                if (ch === "\\") {
+                  pos += 2;
+                  continue;
+                }
+                if (ch === "\"") {
+                  pos += 1;
+                  const raw = source.slice(start, pos);
+                  return { type: "primitive", start, end: pos, value: JSON.parse(raw) };
+                }
+                pos += 1;
+              }
+              throw new Error("Unterminated string in wrangler.jsonc");
+            }
+            function parseObject() {
+              const start = pos;
+              pos += 1;
+              const properties = [];
+              skipTrivia();
+              while (pos < source.length && source[pos] !== "}") {
+                if (source[pos] !== "\"") throw new Error(`Expected object key at offset ${pos}`);
+                const keyNode = parseString();
+                skipTrivia();
+                if (source[pos] !== ":") throw new Error(`Expected ':' at offset ${pos}`);
+                pos += 1;
+                skipTrivia();
+                const valueNode = parseValue();
+                properties.push({ key: keyNode.value, keyStart: keyNode.start, keyEnd: keyNode.end, value: valueNode });
+                skipTrivia();
+                if (source[pos] === ",") {
+                  pos += 1;
+                  skipTrivia();
+                } else if (source[pos] !== "}") {
+                  throw new Error(`Expected ',' or '}' at offset ${pos}`);
+                }
+              }
+              if (source[pos] !== "}") throw new Error("Unterminated object in wrangler.jsonc");
+              pos += 1;
+              return { type: "object", start, end: pos, properties };
+            }
+            function parseArray() {
+              const start = pos;
+              pos += 1;
+              const elements = [];
+              skipTrivia();
+              while (pos < source.length && source[pos] !== "]") {
+                elements.push(parseValue());
+                skipTrivia();
+                if (source[pos] === ",") {
+                  pos += 1;
+                  skipTrivia();
+                } else if (source[pos] !== "]") {
+                  throw new Error(`Expected ',' or ']' at offset ${pos}`);
+                }
+              }
+              if (source[pos] !== "]") throw new Error("Unterminated array in wrangler.jsonc");
+              pos += 1;
+              return { type: "array", start, end: pos, elements };
+            }
+            function parseLiteral() {
+              const start = pos;
+              while (pos < source.length && !/[\s,\]\}/]/.test(source[pos])) pos += 1;
+              const raw = source.slice(start, pos);
+              return { type: "primitive", start, end: pos, value: JSON.parse(raw) };
+            }
+            function parseValue() {
+              skipTrivia();
+              const ch = source[pos];
+              if (ch === "{") return parseObject();
+              if (ch === "[") return parseArray();
+              if (ch === "\"") return parseString();
+              return parseLiteral();
+            }
+            const root = parseValue();
+            skipTrivia();
+            if (pos !== source.length) throw new Error(`Unexpected trailing token at offset ${pos}`);
+            return root;
           }
 
-          function findBinding(config, key, binding) {
-            const match = Array.isArray(config[key])
-              ? config[key].find((item) => item && typeof item === "object" && item.binding === binding)
+          function astToValue(node) {
+            if (node.type === "primitive") return node.value;
+            if (node.type === "array") return node.elements.map(astToValue);
+            const result = {};
+            for (const prop of node.properties) result[prop.key] = astToValue(prop.value);
+            return result;
+          }
+
+          function getProp(objNode, key) {
+            return objNode && objNode.type === "object" ? objNode.properties.find((p) => p.key === key) : undefined;
+          }
+
+          function getPropValue(objNode, key) {
+            const prop = getProp(objNode, key);
+            return prop && prop.value.type === "primitive" ? prop.value.value : undefined;
+          }
+
+          function lineIndentAt(source, offset) {
+            const lineStart = source.lastIndexOf("\n", offset - 1) + 1;
+            const match = /^[ \t]*/.exec(source.slice(lineStart, offset));
+            return match ? match[0] : "";
+          }
+
+          function findBindingNode(root, key, binding) {
+            const arr = getProp(root, key)?.value;
+            const match = arr && arr.type === "array"
+              ? arr.elements.find((item) => item.type === "object" && getPropValue(item, "binding") === binding)
               : undefined;
             if (!match) throw new Error(`wrangler.jsonc must contain ${binding} in ${key}.`);
             return match;
           }
 
-          function findQueueProducer(config, binding) {
-            return Array.isArray(config.queues?.producers)
-              ? config.queues.producers.find((item) => item && typeof item === "object" && item.binding === binding)
+          function findQueueProducerNode(root, binding) {
+            const producers = getProp(getProp(root, "queues")?.value, "producers")?.value;
+            return producers && producers.type === "array"
+              ? producers.elements.find((item) => item.type === "object" && getPropValue(item, "binding") === binding)
               : undefined;
           }
 
-          function findQueueConsumer(config, queueName) {
-            return Array.isArray(config.queues?.consumers)
-              ? config.queues.consumers.find((item) => item && typeof item === "object" && item.queue === queueName)
+          function findQueueConsumerNode(root, queueName) {
+            const consumers = getProp(getProp(root, "queues")?.value, "consumers")?.value;
+            return consumers && consumers.type === "array"
+              ? consumers.elements.find((item) => item.type === "object" && getPropValue(item, "queue") === queueName)
               : undefined;
           }
 
+          // 字段级无损补丁：只替换值发生变化的 span 或追加缺失字段，保留全部 JSONC 注释与数组行内排版。
           const preserved = JSON.parse(readFileSync(process.env.PRESERVE_PATH, "utf8"));
-          const config = JSON.parse(stripJsoncComments(readFileSync("wrangler.jsonc", "utf8")));
-          const d1 = findBinding(config, "d1_databases", "DB");
-          const r2 = findBinding(config, "r2_buckets", "ASSETS_BUCKET");
-          const queue = findQueueProducer(config, "MEDIA_ICON_INDEX_REFRESH_QUEUE");
-          config.name = preserved.name;
-          config.main = preserved.main;
-          d1.database_name = preserved.database_name;
-          d1.database_id = preserved.database_id;
-          r2.bucket_name = preserved.bucket_name;
-          if (queue && preserved.media_icon_index_refresh_queue_name) {
-            const templateQueueName = queue.queue;
-            queue.queue = preserved.media_icon_index_refresh_queue_name;
-            const consumer =
-              findQueueConsumer(config, templateQueueName) ??
-              findQueueConsumer(config, preserved.media_icon_index_refresh_queue_name);
-            if (consumer) {
-              consumer.queue = preserved.media_icon_index_refresh_queue_name;
+          const rawSource = readFileSync("wrangler.jsonc", "utf8");
+          const root = parseJsoncAst(rawSource);
+          if (root.type !== "object") throw new Error("wrangler.jsonc root must be a JSON object.");
+
+          const replacements = [];
+          const insertionsByObject = new Map();
+
+          function queuePropertyEdit(objNode, key, nextValue) {
+            const prop = getProp(objNode, key);
+            if (prop) {
+              if (prop.value.type === "primitive" && prop.value.value === nextValue) return;
+              replacements.push({
+                start: prop.value.start,
+                end: prop.value.end,
+                text: JSON.stringify(nextValue, null, 2),
+              });
+              return;
+            }
+            const pending = insertionsByObject.get(objNode) ?? [];
+            pending.push([key, nextValue]);
+            insertionsByObject.set(objNode, pending);
+          }
+
+          const d1Node = findBindingNode(root, "d1_databases", "DB");
+          const r2Node = findBindingNode(root, "r2_buckets", "ASSETS_BUCKET");
+          const queueNode = findQueueProducerNode(root, "MEDIA_ICON_INDEX_REFRESH_QUEUE");
+
+          queuePropertyEdit(root, "name", preserved.name);
+          queuePropertyEdit(root, "main", preserved.main);
+          queuePropertyEdit(d1Node, "database_name", preserved.database_name);
+          queuePropertyEdit(d1Node, "database_id", preserved.database_id);
+          queuePropertyEdit(r2Node, "bucket_name", preserved.bucket_name);
+
+          if (queueNode && preserved.media_icon_index_refresh_queue_name) {
+            const templateQueueName = getPropValue(queueNode, "queue");
+            queuePropertyEdit(queueNode, "queue", preserved.media_icon_index_refresh_queue_name);
+            const consumerNode =
+              findQueueConsumerNode(root, templateQueueName) ??
+              findQueueConsumerNode(root, preserved.media_icon_index_refresh_queue_name);
+            if (consumerNode) {
+              queuePropertyEdit(consumerNode, "queue", preserved.media_icon_index_refresh_queue_name);
               if (preserved.media_icon_index_refresh_dead_letter_queue_name) {
-                consumer.dead_letter_queue = preserved.media_icon_index_refresh_dead_letter_queue_name;
+                queuePropertyEdit(
+                  consumerNode,
+                  "dead_letter_queue",
+                  preserved.media_icon_index_refresh_dead_letter_queue_name,
+                );
               }
             }
           }
-          config.vars = {
-            ...(config.vars && typeof config.vars === "object" && !Array.isArray(config.vars) ? config.vars : {}),
-            ...preserved.vars,
-          };
-          if (typeof config.main !== "string" || config.main !== preserved.main) {
-            throw new Error(`wrangler.jsonc main entry mismatch after sync: expected ${preserved.main}, got ${config.main}`);
+
+          const varsProp = getProp(root, "vars");
+          const preservedVars = preserved.vars && typeof preserved.vars === "object" && !Array.isArray(preserved.vars)
+            ? preserved.vars
+            : {};
+          if (varsProp && varsProp.value.type === "object") {
+            for (const [varKey, varValue] of Object.entries(preservedVars)) {
+              queuePropertyEdit(varsProp.value, varKey, varValue);
+            }
+          } else if (Object.keys(preservedVars).length > 0) {
+            queuePropertyEdit(root, "vars", preservedVars);
           }
-          if (d1.database_id !== preserved.database_id || d1.database_id === "00000000-0000-0000-0000-000000000000") {
-            throw new Error("wrangler.jsonc DB database_id was not preserved properly.");
+
+          for (const [objNode, entries] of insertionsByObject.entries()) {
+            const closingIndent = lineIndentAt(rawSource, objNode.end - 1);
+            const propIndent = objNode.properties.length > 0
+              ? lineIndentAt(rawSource, objNode.properties[0].keyStart)
+              : `${closingIndent}  `;
+            const formattedEntries = entries.map(([key, value]) => {
+              const serialized = JSON.stringify(value, null, 2).replace(/\n/g, `\n${propIndent}`);
+              return `${propIndent}${JSON.stringify(key)}: ${serialized}`;
+            });
+            if (objNode.properties.length === 0) {
+              replacements.push({
+                start: objNode.start + 1,
+                end: objNode.end - 1,
+                text: `\n${formattedEntries.join(",\n")}\n${closingIndent}`,
+              });
+            } else {
+              const lastProp = objNode.properties[objNode.properties.length - 1];
+              const between = rawSource.slice(lastProp.value.end, objNode.end - 1);
+              const hasTrailingComma = /^\s*,/.test(between);
+              const insertOffset = hasTrailingComma
+                ? lastProp.value.end + between.indexOf(",") + 1
+                : lastProp.value.end;
+              const prefix = hasTrailingComma ? "\n" : ",\n";
+              replacements.push({
+                start: insertOffset,
+                end: insertOffset,
+                text: `${prefix}${formattedEntries.join(",\n")}`,
+              });
+            }
           }
-          writeFileSync("wrangler.jsonc", `${JSON.stringify(config, null, 2)}\n`);
+
+          let updatedSource = rawSource;
+          for (const edit of replacements.sort((a, b) => b.start - a.start)) {
+            updatedSource = `${updatedSource.slice(0, edit.start)}${edit.text}${updatedSource.slice(edit.end)}`;
+          }
+
+          // 回读校验，确保写回后的 wrangler.jsonc 语法有效且关键部署字段全部一致。
+          const verifiedConfig = astToValue(parseJsoncAst(updatedSource));
+          const verifiedD1 = Array.isArray(verifiedConfig.d1_databases)
+            ? verifiedConfig.d1_databases.find((item) => item && item.binding === "DB")
+            : undefined;
+          const verifiedR2 = Array.isArray(verifiedConfig.r2_buckets)
+            ? verifiedConfig.r2_buckets.find((item) => item && item.binding === "ASSETS_BUCKET")
+            : undefined;
+          if (verifiedConfig.name !== preserved.name) {
+            throw new Error(`wrangler.jsonc name mismatch after sync: expected ${preserved.name}, got ${verifiedConfig.name}`);
+          }
+          if (typeof verifiedConfig.main !== "string" || verifiedConfig.main !== preserved.main) {
+            throw new Error(`wrangler.jsonc main entry mismatch after sync: expected ${preserved.main}, got ${verifiedConfig.main}`);
+          }
+          if (!verifiedD1 || verifiedD1.database_name !== preserved.database_name || verifiedD1.database_id !== preserved.database_id || verifiedD1.database_id === "00000000-0000-0000-0000-000000000000") {
+            throw new Error("wrangler.jsonc DB binding was not preserved properly.");
+          }
+          if (!verifiedR2 || verifiedR2.bucket_name !== preserved.bucket_name) {
+            throw new Error("wrangler.jsonc ASSETS_BUCKET was not preserved properly.");
+          }
+          if (preserved.media_icon_index_refresh_queue_name) {
+            const verifiedProducer = Array.isArray(verifiedConfig.queues?.producers)
+              ? verifiedConfig.queues.producers.find((item) => item && item.binding === "MEDIA_ICON_INDEX_REFRESH_QUEUE")
+              : undefined;
+            const verifiedConsumer = Array.isArray(verifiedConfig.queues?.consumers)
+              ? verifiedConfig.queues.consumers.find((item) => item && item.queue === preserved.media_icon_index_refresh_queue_name)
+              : undefined;
+            if (verifiedProducer && verifiedProducer.queue !== preserved.media_icon_index_refresh_queue_name) {
+              throw new Error("wrangler.jsonc MEDIA_ICON_INDEX_REFRESH_QUEUE producer was not preserved properly.");
+            }
+            if (
+              verifiedConsumer &&
+              preserved.media_icon_index_refresh_dead_letter_queue_name &&
+              verifiedConsumer.dead_letter_queue !== preserved.media_icon_index_refresh_dead_letter_queue_name
+            ) {
+              throw new Error("wrangler.jsonc MEDIA_ICON_INDEX_REFRESH_QUEUE dead_letter_queue was not preserved properly.");
+            }
+          }
+          for (const [varKey, varValue] of Object.entries(preservedVars)) {
+            if (verifiedConfig.vars?.[varKey] !== varValue) {
+              throw new Error(`wrangler.jsonc vars.${varKey} was not preserved properly.`);
+            }
+          }
+          if (updatedSource !== rawSource) {
+            writeFileSync("wrangler.jsonc", updatedSource);
+          }
           NODE
 
           # 重新应用集中管理的本地补丁（如前端栏目注册）。上游把被补丁文件改动过大时，

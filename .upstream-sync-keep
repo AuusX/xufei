@@ -18,3 +18,4 @@ docs/CUSTOMIZATION.md
 apps/worker/src/custom
 apps/web/src/custom
 e2e/cloudflare-check/carpool.spec.ts
+scripts/sync-renewlet-upstream-replay.test.mjs
