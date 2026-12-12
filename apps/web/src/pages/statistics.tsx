@@ -19,16 +19,20 @@ import type { Subscription, SubscriptionCollectionItem } from '@/types/subscript
 import { EditSubscriptionDialog } from '@/components/edit-subscription-dialog';
 import { DeferredRenewSubscriptionDialog } from '@/components/renew-subscription-dialog-loader';
 import { Header } from '@/components/header';
+import { Skeleton } from '@/components/ui/skeleton';
 import { StatisticsPageSkeleton } from '@/components/loading-skeleton';
+import { useRouteReady } from '@/components/route-progress';
 import { QueryErrorState } from '@/components/query-error-state';
+import { ExchangeRateErrorFeedback } from '@/components/exchange-rate-error-feedback';
+import { ExchangeRateRefreshButton } from '@/components/exchange-rate-refresh-button';
 import { SubscriptionDetailDialog } from '@/components/subscription-detail-dialog';
 import { DeferredStatisticsCharts } from '@/components/statistics-charts-loader';
-import { CircleHelp, RefreshCw } from 'lucide-react';
+import { CircleHelp } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { formatCompactCurrencyAmount } from '@/lib/currency';
 import { useReportExchangeRates } from '@/hooks/use-report-exchange-rates';
 import { moneyToNumber } from "@renewlet/shared/money";
-import { Button } from '@/components/ui/button';
+import { toast } from '@/components/ui/sonner';
 import { Switch } from '@/components/ui/switch';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useSubscriptionAnalytics, useSubscriptionFacets } from '@/hooks/use-subscriptions';
@@ -39,7 +43,7 @@ import { useSubscriptionCrud } from '@/modules/subscriptions/application/use-sub
 import { resolveSubscriptionPriceReferenceCurrency } from '@/modules/subscriptions/domain/subscription-price-reference';
 import { useI18n } from '@/i18n/I18nProvider';
 import { useSubscriptionDetailDialog } from '@/hooks/use-subscription-detail-dialog';
-import { todayDateOnlyInTimeZone } from '@/lib/time/date-only';
+import { useZonedToday } from '@/hooks/use-zoned-today';
 
 /** 空订阅数组：用于在数据未加载完成时提供稳定引用，避免 useMemo 依赖抖动。 */
 const EMPTY_SUBSCRIPTIONS: SubscriptionCollectionItem[] = [];
@@ -109,9 +113,20 @@ const Statistics = () => {
   const { locale, t, formatCurrency, formatDateTime } = useI18n();
   const [personalCostBasis, setPersonalCostBasis] = useState(false);
 
-  const { convert, loading: ratesLoading, refresh: refreshRates, lastUpdated, error: ratesError, sourceDate: ratesSourceDate } = useReportExchangeRates(settings?.exchangeRateProvider);
+  const {
+    convert,
+    loading: ratesLoading,
+    isRefreshing: ratesRefreshing,
+    refresh: refreshRates,
+    lastUpdated,
+    error: ratesError,
+    errorDetails: ratesErrorDetails,
+    sourceDate: ratesSourceDate,
+  } = useReportExchangeRates(settings?.exchangeRateProvider);
+  const ratesRefreshPending = ratesLoading || ratesRefreshing;
   const currencyRatesReady = Boolean(ratesSourceDate) && !ratesLoading;
-  const stats = useStatisticsModel(subscriptions, config, monthlyBudget, defaultCurrency, convert, timeZone, locale, personalCostBasis ? "personal" : "total");
+  const today = useZonedToday(timeZone);
+  const stats = useStatisticsModel(subscriptions, config, monthlyBudget, defaultCurrency, convert, today, locale, personalCostBasis ? "personal" : "total");
   const {
     editingSubscription,
     editingCollectionItem,
@@ -128,12 +143,13 @@ const Statistics = () => {
     handleEditSubscription,
     handleRenewSubscription,
     handleSubmitRenewSubscription,
+    handleRefreshRenewSubscription,
+    handleEditRenewSubscription,
     handleSaveSubscription,
     handleEditDialogOpenChange,
     handleRenewDialogOpenChange,
   } = useSubscriptionCrud(subscriptions);
   const availableTags = facetsQuery.data?.tags ?? [];
-  const today = useMemo(() => todayDateOnlyInTimeZone(new Date(), timeZone), [timeZone]);
   const {
     detailDialogOpen,
     selectedDetailSubscription,
@@ -145,7 +161,14 @@ const Statistics = () => {
   const handleEditFromDetail = useCallback((subscription: Subscription) => {
     handleEditSubscription(subscription.id);
   }, [handleEditSubscription]);
+  const handleRefreshRates = useCallback(async () => {
+    const result = await refreshRates();
+    if (result.status === "succeeded") {
+      toast.success(t("exchangeRates.updated"));
+    }
+  }, [refreshRates, t]);
 
+  useRouteReady(subscriptionsQuery.isPending || settingsQuery.isPending || stats === undefined);
   // 汇率 hook 有内置 fallback；远端刷新中继续渲染统计内容，避免切页后因为第三方汇率慢而整页回退骨架。
   if (subscriptionsQuery.isPending || settingsQuery.isPending) {
     return (
@@ -173,7 +196,7 @@ const Statistics = () => {
     <div className="app-page bg-background">
       <Header onAddSubscription={handleAddSubscription} availableTags={availableTags} />
 
-      <main className="app-main mx-auto max-w-7xl">
+      <main className="app-main mx-auto max-w-7xl" aria-busy={stats === undefined}>
         <div className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="min-w-0">
             <h1 className="text-2xl font-bold text-foreground">{t("statistics.title")}</h1>
@@ -183,23 +206,17 @@ const Statistics = () => {
               </p>
             ) : null}
           </div>
-          <Button 
-            variant="outline" 
-            size="sm" 
-            onClick={() => void refreshRates()}
-            disabled={ratesLoading}
-            className="w-full gap-2 sm:w-auto"
-          >
-            <RefreshCw className={cn("h-4 w-4", ratesLoading && "animate-spin")} />
-            {t("statistics.refreshRates")}
-          </Button>
+          <ExchangeRateRefreshButton
+            label={t("statistics.refreshRates")}
+            pending={ratesRefreshPending}
+            onRefresh={handleRefreshRates}
+            className="w-full sm:w-auto"
+          />
         </div>
 
-        {ratesError && (
-          <div className="mb-4 p-3 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-600 text-sm">
-            {t("statistics.ratesError", { error: ratesError })}
-          </div>
-        )}
+        {ratesError ? (
+          <ExchangeRateErrorFeedback error={ratesError} details={ratesErrorDetails} />
+        ) : null}
 
         {/* 总体统计 */}
         <section className="mb-8">
@@ -210,81 +227,87 @@ const Statistics = () => {
               {t("statistics.personalCostBasis")}
             </label>
           </div>
-          <div className="grid grid-cols-1 min-[380px]:grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
-            <StatBox
-              value={stats.activeCount}
-              label={t("statistics.activeSubscriptions")}
-              variant="primary"
-            />
-            <StatBox
-              value={formatCurrency(stats.totalMonthly, defaultCurrency)}
-              label={t("statistics.monthlyCost", { currency: defaultCurrency })}
-              variant="primary"
-            />
-            <StatBox
-              value={formatCompactCurrencyAmount(stats.totalDaily, defaultCurrency, locale)}
-              label={t("statistics.dailyCost", { currency: defaultCurrency })}
-              variant="primary"
-            />
-            <StatBox
-              value={formatCurrency(stats.totalAnnual, defaultCurrency)}
-              label={t("statistics.annualCost", { currency: defaultCurrency })}
-              variant="primary"
-            />
-            <StatBox
-              value={formatCurrency(stats.avgMonthlyPerSub, defaultCurrency)}
-              label={t("statistics.avgMonthly")}
-            />
-            <StatBox
-              value={stats.mostExpensive ? formatCurrency(convert(stats.mostExpensive.price, stats.mostExpensive.currency, defaultCurrency), defaultCurrency) : '-'}
-              label={stats.mostExpensive ? t("statistics.mostExpensiveNamed", { name: stats.mostExpensive.name }) : t("statistics.mostExpensive")}
-            />
-            <StatBox
-              value={formatCurrency(stats.thisMonthDue, defaultCurrency)}
-              label={t("statistics.thisMonthDue")}
-              variant="warning"
-            />
-            <StatBox
-              value={`${stats.budgetUsedPercent.toFixed(1)}%`}
-              label={t("statistics.budgetPercent")}
-              variant={stats.budgetUsedPercent > 80 ? 'warning' : 'primary'}
-            />
-            <StatBox
-              value={formatCurrency(stats.budgetRemaining, defaultCurrency)}
-              label={t("statistics.budgetRemaining")}
-              variant={stats.budgetRemaining < 0 ? 'warning' : 'success'}
-            />
-            <StatBox
-              value={stats.inactiveCount}
-              label={t("statistics.inactiveSubscriptions")}
-            />
-            <StatBox
-              value={formatCurrency(stats.monthlySavings, defaultCurrency)}
-              label={t("statistics.monthlySavings")}
-              variant="success"
-              description={t("statistics.monthlySavingsDescription")}
-            />
-            <StatBox
-              value={formatCurrency(stats.annualSavings, defaultCurrency)}
-              label={t("statistics.annualSavings")}
-              variant="success"
-              description={t("statistics.annualSavingsDescription")}
-            />
-          </div>
+          {stats ? (
+            <div className="grid grid-cols-1 min-[380px]:grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+              <StatBox
+                value={stats.activeCount}
+                label={t("statistics.activeSubscriptions")}
+                variant="primary"
+              />
+              <StatBox
+                value={formatCurrency(stats.totalMonthly, defaultCurrency)}
+                label={t("statistics.monthlyCost", { currency: defaultCurrency })}
+                variant="primary"
+              />
+              <StatBox
+                value={formatCompactCurrencyAmount(stats.totalDaily, defaultCurrency, locale)}
+                label={t("statistics.dailyCost", { currency: defaultCurrency })}
+                variant="primary"
+              />
+              <StatBox
+                value={formatCurrency(stats.totalAnnual, defaultCurrency)}
+                label={t("statistics.annualCost", { currency: defaultCurrency })}
+                variant="primary"
+              />
+              <StatBox
+                value={formatCurrency(stats.avgMonthlyPerSub, defaultCurrency)}
+                label={t("statistics.avgMonthly")}
+              />
+              <StatBox
+                value={stats.mostExpensive ? formatCurrency(convert(stats.mostExpensive.price, stats.mostExpensive.currency, defaultCurrency), defaultCurrency) : '-'}
+                label={stats.mostExpensive ? t("statistics.mostExpensiveNamed", { name: stats.mostExpensive.name }) : t("statistics.mostExpensive")}
+              />
+              <StatBox
+                value={formatCurrency(stats.thisMonthDue, defaultCurrency)}
+                label={t("statistics.thisMonthDue")}
+                variant="warning"
+              />
+              <StatBox
+                value={`${stats.budgetUsedPercent.toFixed(1)}%`}
+                label={t("statistics.budgetPercent")}
+                variant={stats.budgetUsedPercent > 80 ? 'warning' : 'primary'}
+              />
+              <StatBox
+                value={formatCurrency(stats.budgetRemaining, defaultCurrency)}
+                label={t("statistics.budgetRemaining")}
+                variant={stats.budgetRemaining < 0 ? 'warning' : 'success'}
+              />
+              <StatBox
+                value={stats.inactiveCount}
+                label={t("statistics.inactiveSubscriptions")}
+              />
+              <StatBox
+                value={formatCurrency(stats.monthlySavings, defaultCurrency)}
+                label={t("statistics.monthlySavings")}
+                variant="success"
+                description={t("statistics.monthlySavingsDescription")}
+              />
+              <StatBox
+                value={formatCurrency(stats.annualSavings, defaultCurrency)}
+                label={t("statistics.annualSavings")}
+                variant="success"
+                description={t("statistics.annualSavingsDescription")}
+              />
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 min-[380px]:grid-cols-2 sm:grid-cols-3 lg:grid-cols-4">
+              {Array.from({ length: 12 }, (_, index) => <Skeleton key={index} className="h-24 rounded-xl" />)}
+            </div>
+          )}
         </section>
 
-        <DeferredStatisticsCharts
-          trendData={stats.trendData}
-          categoryData={stats.categoryData}
-          paymentData={stats.paymentData}
-          budgetChartData={stats.budgetChartData}
-          defaultCurrency={defaultCurrency}
-          monthlyBudget={monthlyBudget}
-          monthlyBudgetAmount={monthlyBudgetAmount}
-          totalMonthly={stats.totalMonthly}
-          budgetRemaining={stats.budgetRemaining}
-          onViewSubscriptionDetails={handleViewTrendSubscriptionDetails}
-        />
+        <DeferredStatisticsCharts data={stats ? {
+          trendData: stats.trendData,
+          categoryData: stats.categoryData,
+          paymentData: stats.paymentData,
+          budgetChartData: stats.budgetChartData,
+          defaultCurrency,
+          monthlyBudget,
+          monthlyBudgetAmount,
+          totalMonthly: stats.totalMonthly,
+          budgetRemaining: stats.budgetRemaining,
+          onViewSubscriptionDetails: handleViewTrendSubscriptionDetails,
+        } : undefined} />
       </main>
 
       <EditSubscriptionDialog
@@ -315,7 +338,9 @@ const Statistics = () => {
         open={renewDialogOpen}
         today={today}
         submitting={renewSubmitting}
-        error={renewError instanceof Error ? renewError.message : null}
+        error={renewError}
+        onRefresh={handleRefreshRenewSubscription}
+        onEdit={handleEditRenewSubscription}
         restoreFocusRef={renewRestoreFocusRef}
         onOpenChange={handleRenewDialogOpenChange}
         onSubmit={handleSubmitRenewSubscription}

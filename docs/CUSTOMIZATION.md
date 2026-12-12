@@ -15,7 +15,7 @@ pnpm monorepo：
 
 | 目录 | 作用 | 你会不会碰 |
 |---|---|---|
-| `apps/worker/` | Cloudflare Worker（Hono，入口见 `wrangler.jsonc` 的 `main`） | 只加 `custom/`，不改上游 `.ts` |
+| `apps/worker/` | Cloudflare Worker（Hono，入口见 `wrangler.jsonc` 的 `main`） | 只加 `custom/` + 极小入口/Cron 补丁 |
 | `apps/web/` | React 前端（构建到 `apps/web/dist`，由 Worker 的 `ASSETS` 托管） | 只加 `custom/` + 极小注册补丁 |
 | `apps/website/` `apps/docker-server/` | 官网 / Docker 部署线 | 一般不碰 |
 | `packages/shared/` | 前后端共享库 | 只读引用 |
@@ -26,14 +26,14 @@ pnpm monorepo：
 
 ## 2. 上游同步为什么会“吃掉”你的改动
 
-`Sync Renewlet Upstream`（`.github/workflows/sync-renewlet-upstream.yml`）不是 `git merge`
-（本仓库与上游**没有共同历史**，是 Deploy Button 快照，无法正常 merge），而是**整树镜像**：
+`Sync Renewlet Upstream`（`.github/workflows/sync-renewlet-upstream.yml`）不是历史合并
+（本仓库与上游**没有共同历史**，是 Deploy Button 快照，无法正常 merge），而是按**锁定版本（tag / commit）**做**整树镜像**：
 
-```
-git restore --source upstream/main --staged --worktree :/
+```bash
+git restore --source "${upstream_commit}" --staged --worktree -- ':/' "${exclude_args[@]}"
 ```
 
-它把工作树**整体还原成上游**：上游没有的文件被**删除**，你改过的上游文件被**还原**。
+它会把除排除清单外的工作树**整体还原成目标上游版本**：上游没有的文件被**删除**，你改过的上游文件被**还原**。
 所以任何“散落在上游目录里”的自定义改动，下次同步都会消失。
 
 ---
@@ -41,18 +41,19 @@ git restore --source upstream/main --staged --worktree :/
 ## 3. 三层保护（本仓库已改造）
 
 ### Layer 1 — 排除层：`.upstream-sync-keep`
-清单里的路径（含整棵子目录）在镜像时用 `git pathspec :(exclude)` 跳过，**永不被上游覆盖/删除**。
-新增自定义目录时，务必同步登记到这个文件。
+清单里的路径（含整棵子目录与定制测试/配置，如 `e2e/cloudflare-check/carpool.spec.ts`、`e2e/cloudflare-check/playwright.carpool.config.ts`、`scripts/sync-renewlet-upstream-replay.test.mjs`）在镜像时用 `git pathspec :(exclude)` 跳过，**永不被上游覆盖/删除**。
+新增自定义目录或独立定制测试文件时，务必同步登记到这个文件。
 
-### Layer 2 — Cloudflare 配置字段级保留
-`wrangler.jsonc` **不**放进排除清单（否则收不到上游对兼容日期 / assets 的改进），
-而是由 workflow 在镜像后**把你的这些字段写回**：
+### Layer 2 — Cloudflare 配置字段级保留（保留 JSONC 注释与格式）
+`wrangler.jsonc` **不**放进排除清单（否则收不到上游对兼容日期 / `upload_source_maps` / `alias` / `observability` / `assets` 等改进），
+而是由 workflow 在镜像后通过 **纯 Node JSONC span 补丁** 只替换值发生变化的字段或追加缺失的自定义键，**完整保留上游注释、空行与行内数组格式**（重复同步同一 tag 不会产生纯格式 diff），并在写回后重新解析校验一致性：
 
 - `name`（Worker 名）
-- `main`（Worker 入口；默认即上游 `index.ts`，保留只为你日后想换自定义入口时不被覆盖）
-- D1 `database_name` / `database_id`
+- `main`（Worker 入口；同步前后均断言非空且与原配置一致，防止被上游入口变更静默覆盖）
+- D1 `database_name` / `database_id`（同步前后均断言非空且不为上游占位 UUID `00000000-0000-0000-0000-000000000000`）
 - R2 `bucket_name`
-- `vars`（你的值优先，上游新增的 var 会并入）
+- Queue `MEDIA_ICON_INDEX_REFRESH_QUEUE` 队列名及对应 consumer 的 `dead_letter_queue`
+- `vars`（你的值优先，上游新增的默认 var 会并入）
 
 > 需要保留更多 wrangler 字段（如自定义 `routes`）时，改 workflow 里两处 node 块的 `preserved` 对象即可。
 
@@ -63,44 +64,41 @@ git restore --source upstream/main --staged --worktree :/
 
 ---
 
-## 4. 一次上游同步会发生什么（改造后）
+## 4. 一次上游同步会发生什么（锁定版本 + 审查分支）
 
-1. 手动在 GitHub Actions 触发 `Sync Renewlet Upstream`。
-2. 备份 `.github/workflows/`，抓取 `wrangler.jsonc` 的保留字段。
-3. 镜像上游，但 `:(exclude)` 掉 `.upstream-sync-keep` 里的路径。
-4. 还原 workflow 目录、写回 wrangler 保留字段。
-5. 重新应用 `patches/*.patch`（失败即中止）。
-6. commit 并 push 到触发分支（默认 `main`）→ Cloudflare Builds 部署。
+1. 在 GitHub Actions 选择**专用审查分支**（允许 `upstream-sync`、`upstream-sync/*`、`upgrade/*`、`sync/*`、`review/*`）手动触发 `Sync Renewlet Upstream`。
+   - **部署分支与 Tag 保护**：如果在 `main`、`dev`（同样会触发 `.github/workflows/cloudflare-worker.yml` 部署）、`release/*`、任意 Git tag（`refs/tags/*`）或非审查分支上触发，workflow 会立即报错退出，禁止直接写回部署分支或发布标记。
+   - **锁定版本与 SHA 核对**：填写目标上游版本 `upstream_ref`（如 `v0.3.40`），建议同时填写 40 位完整 `expected_sha`；解析出的 commit SHA 不匹配时立即中止。
+2. 备份 `.github/workflows/`，读取并校验 `wrangler.jsonc` 的保留字段（含 `name`、`main` 与非占位 D1 `database_id`）。
+3. `git fetch --no-tags upstream "${upstream_ref}"` 并校验 commit SHA。
+4. 镜像目标上游版本的文件树，但用 `:(exclude)` 跳过 `.upstream-sync-keep` 里的全部路径。
+5. 还原 `.github/workflows/`、以**保留注释和格式的 JSONC 字段级补丁**写回并断言 `wrangler.jsonc` 保留字段（重复同步同一 tag 零 diff 幂等退出）。
+6. 按序重新应用 `patches/*.patch`（任一失败即中止，不 commit、不 push）。
+7. commit 并 push 到当前审查分支；经差异审查与校验（含 `pnpm check:deploy` 中的离线同步回放测试 `scripts/sync-renewlet-upstream-replay.test.mjs`）后再通过 PR 合并到 `main` 触发部署。
 
-### （可选）审核式同步
-若想“上游更新先审核再上线”，不要在 `main` 上触发，而是：
+### 标准审核式同步流程
 
-```
-# 一次性建分支
+```bash
+# 一次性建审查分支（或按版本建 upgrade/renewlet-vX.Y.Z）
 git switch -c upstream-sync && git push -u origin upstream-sync
 ```
 
-之后在 Actions 里**选择 `upstream-sync` 分支**运行 `Sync Renewlet Upstream`，它会 push 到
-`upstream-sync`；在 GitHub 开 `upstream-sync → main` 的 PR，diff 里只会出现**上游变更**
-（你的自定义目录被排除，不参与 diff），看过无误再合并，Cloudflare 才部署生产。
+在 GitHub Actions 里**选择该审查分支**运行 `Sync Renewlet Upstream`，指定 `upstream_ref`（如 `v0.3.40`）与 `expected_sha`；
+workflow 会把结果 push 到该审查分支。核对差异、补丁、配置与测试无误后再开 PR 合并到 `main`。
 
 ---
 
 ## 5. 如何加一个后端功能
 
-自定义逻辑放 `apps/worker/src/custom/`，导出一个 `registerXxxRoutes(app)`，再用一处**最小补丁**
-让上游 `index.ts` 调用它（和前端注册栏目同一套 `patches/` 机制）：
+自定义逻辑放 `apps/worker/src/custom/`，导出路由注册与（可选）定时任务入口，再用**最小补丁**接入上游核心文件（和前端注册栏目同一套 `patches/` 机制）：
 
-- 在 `custom/<feature>/routes.ts` 导出 `registerXxxRoutes(app)`，用 `app.get/post/...` 把接口挂到上游
-  传入的 Hono `app` 上；接口一律用 **`/api/custom/*`** 前缀（天然落在 wrangler 的
-  `run_worker_first: /api/*`，无需改路由配置）。
-- `index.ts` 里加两行（import + `registerXxxRoutes(app);`），做成 `patches/000X-*.patch`，同步后自动重打。
+- 在 `custom/<feature>/routes.ts` 导出 `registerXxxRoutes(app)`，用 `app.get/post/...` 把接口挂到上游传入的 Hono `app` 上；接口一律用 **`/api/custom/*`** 前缀（天然落在 wrangler 的 `run_worker_first: /api/*`，无需改路由配置）。
+- 上游 `apps/worker/src/index.ts` 的最小改动包括：import + `registerXxxRoutes(app)`、把 `/api/custom/<feature>/` 纳入全局同源 CSRF 校验（`requireSameOriginUnsafe`），以及在 `workerProductRouteManifest()` 中排除该前缀（避免 `pnpm check:route-parity` 将仅 Worker 侧接口误报为 Go 端缺失）。
+- 若需后台定时任务，不要在 `scheduled` 另起无界循环，而是像拼车提醒一样在 `apps/worker/src/cron.ts` 的 `runCronTick` 中复用同一 `CronBudget` 接入，并将 `cron.ts` 与 `index.ts` 的改动一起收进补丁（见 `patches/0002-mount-carpool-routes.patch`）。
 - 复用上游 `requireAuth(request, env)` 鉴权、`http.ts` 响应助手、全局 locale middleware 与 `onError`。
-- 自定义数据表用运行时 `CREATE TABLE IF NOT EXISTS` **懒建**（见 `apps/worker/src/custom/carpool/store.ts`），
-  不占用上游迁移编号、不依赖 `wrangler d1 migrations apply` 流水线。
+- 自定义数据表与索引在 `apps/worker/src/custom/carpool/schema.ts` 用运行时 `CREATE TABLE IF NOT EXISTS` / 幂等 `ALTER TABLE` 懒建与补列（`ensureCarpoolSchema` / `ensureCarpoolCronSchema`），不占用上游迁移编号、不依赖 `wrangler d1 migrations apply` 流水线。
 
-> 除 `index.ts` 那处两行补丁外，只**引用（import）**上游函数、不修改上游文件。上游若改了被引用的签名，
-> 或改动 `index.ts` 导致补丁冲突，`check:cloudflare` typecheck / 同步时的 `git apply` 会报错，不会静默出错。
+> 除补丁中登记的最小接入点外，只**引用（import）**上游函数、不散改上游文件。上游若改了被引用的签名或核心文件上下文，`pnpm check:cloudflare` / 同步时的 `git apply` 会直接报错，不会静默出错。
 
 ## 6. 如何加一个前端栏目
 
@@ -108,35 +106,84 @@ git switch -c upstream-sync && git push -u origin upstream-sync
 - 只有**两处**核心注册需要动，且做成补丁：
   - `apps/web/src/App.tsx`：加一条 `<Route>`。
   - `apps/web/src/components/header.tsx`：加一个导航项。
-- 生成补丁：`git diff -- apps/web/src/App.tsx apps/web/src/components/header.tsx > patches/0001-register-carpool-nav.patch`
+- **保留客户端包体预算不放宽**：新增导航项不能破坏上游 `apps/web/scripts/check-client-bundle-budget.mjs` 压缩预算；本仓库通过 `patches/0004-client-lazy-loading.patch` 将 `SystemUpdateDialog` 与 `AddToCalendarDialog` 两个弹窗正文拆分为按需加载（配套新增 2 份 loader 单测及适配 4 份既有单测）来维持预算余量。
+- 生成补丁时须显式指定锁定上游基线 `"${UPSTREAM_COMMIT}"`（且全部目标文件含新增文件已跟踪或先 `git add -N`），切勿直接运行无基线 `git diff` 覆盖补丁：
+  `git diff "${UPSTREAM_COMMIT}" -- apps/web/src/App.tsx apps/web/src/components/header.tsx > patches/0001-register-carpool-nav.patch`（完整 4 份补丁的生成命令见 `patches/README.md`）。
 
 ---
 
 ## 7. 本仓库的自定义功能：拼车
 
-拼车 = 系统自带**家庭共享（cost-sharing）**的增强视图。二者**共用同一份数据**
-（订阅上的 `cost_sharing_json`：成员 + 付款金额），因此天然双向同步；拼车独有的
-**上车时间 / 按成员到期时间**存在自定义 overlay 表 `carpool_member_meta`。
+拼车 = 系统自带**家庭共享（cost-sharing）**的增强视图。二者**共用同一份订阅事实**（订阅上的 `cost_sharing_json`：成员与付款金额，并发写入走乐观锁与原子派生状态同步），因此双向同步；拼车独有数据存在 **7 张自定义表**中——其中**旧库已有 6 张拼车表**，本次升级新增**第 7 张**定时提醒调度进度表 `carpool_reminder_progress`（并对旧表 `carpool_notification_log` 幂等补 `kind` 列，共维护 4 个索引，均由 `apps/worker/src/custom/carpool/schema.ts` 懒建/幂等补列）：
+
+| 自定义表 | 来源 | 用途 |
+|---|---|---|
+| `carpool_member_meta` | 旧库已有（6 表之一） | 车友上车/到期日、状态、计费周期、自定义天数、自动算到期、提醒天数、微信/邮箱、人民币实付 `amount_cny`、`reminded_for` 去重标记 |
+| `carpool_subscription_meta` | 旧库已有（6 表之一） | 拼车订阅扩展信息（账号、卡尾号 `card_last4`） |
+| `carpool_plan` | 旧库已有（6 表之一） | 拼车计划（分组） |
+| `carpool_plan_subscription` | 旧库已有（6 表之一） | 拼车计划与订阅的多对一关联 |
+| `carpool_notification` | 旧库已有（6 表之一） | 拼车专属 webhook 配置（独立于系统订阅通知） |
+| `carpool_notification_log` | 旧库已有（6 表之一；升级补 `kind` 列） | 拼车通知日志（`kind` 区分 `reminder` 与 `test`，测试日志不污染定时冷却） |
+| `carpool_reminder_progress` | **升级新增（第 7 张）** | 拼车定时提醒持久化进度、15 分钟并发租约、分页游标、轮转时间戳与 30 分钟失败冷却 |
+
+代码与补丁映射：
 
 | 部件 | 位置 |
 |---|---|
-| 拼车 API（`/api/custom/carpool/*`） | `apps/worker/src/custom/carpool/routes.ts` |
-| Worker 路由挂载补丁 | `patches/0002-mount-carpool-routes.patch`（index.ts 两行） |
-| overlay 表（懒建） | `apps/worker/src/custom/carpool/store.ts` |
+| 拼车 API（`/api/custom/carpool/*`） | `apps/worker/src/custom/carpool/routes.ts`（读写与原子写入见 `store.ts`、`subscription-write.ts`、`notification-store.ts`） |
+| 自定义表与懒迁移 | `apps/worker/src/custom/carpool/schema.ts`（含 Cron 低开销 `sqlite_master` 探测，以及旧库 6 表升级补齐第 7 张 `carpool_reminder_progress`、`kind` 列与索引） |
+| 拼车定时提醒与预算调度 | `apps/worker/src/custom/carpool/reminders.ts`、`apps/worker/src/custom/carpool/reminder-progress.ts` |
+| Worker 路由 + Cron 接入补丁 | `patches/0002-mount-carpool-routes.patch`（同时改动 `apps/worker/src/index.ts` 与 `apps/worker/src/cron.ts`） |
 | 前端栏目 | `apps/web/src/custom/carpool/` |
-| 路由/导航注册补丁 | `patches/0001-register-carpool-nav.patch` |
+| 路由/导航注册补丁 | `patches/0001-register-carpool-nav.patch`（`App.tsx`、`header.tsx`） |
+| UI / i18n 守卫排除补丁 | `patches/0003-exempt-custom-dir-from-product-ui-guards.patch`（`check-form-field-layout.mjs`、`check-i18n-catalogs.mjs`） |
+| 客户端预算与弹窗按需加载补丁 | `patches/0004-client-lazy-loading.patch`（保留客户端包体预算，按需加载 `SystemUpdateDialog` 与 `AddToCalendarDialog` 两个弹窗正文；含 4 个新增正文/loader 单测文件与 4 份既有单测适配，共 10 个文件） |
 
 数据流：
 
 ```
 家庭共享 UI ─┐                                   ┌─ 拼车 UI
             ├─►  subscriptions.cost_sharing_json ◄┤   （写这里 = 两边同步）
-成员/金额 ───┘                                   └─ 上车/到期时间 ─► carpool_member_meta（自定义表）
+成员/金额 ───┘                                   └─ 扩展/计划/通知/进度 ─► 6 张旧拼车表 + 第 7 张调度进度表
 ```
+
+### 拼车金额、提醒与通知行为说明
+
+- **自定义分摊实付优先**：自定义分摊（`custom`）模式下，成员已存的人民币实付（`carpool_member_meta.amount_cny`，含 `0`）优先按月均额用于拼车应收与统计；家庭共享侧仅修改 `cost_sharing_json` 中的外币金额时**不会**清除该实付，如需变更或清除人民币实付须在拼车页编辑该成员金额。
+- **均摊忽略历史实付**：均摊（`equal`）模式下，应收与统计统一按订阅币种与月均平分额计算，忽略历史已存人民币实付（库中 `amount_cny` 原值保留，切回自定义时可找回）。
+- **关闭拼车联动关闭家庭收款提醒**：在拼车页关闭订阅拼车并保存时，会保留车友信息、不再计入应收与「进行中的拼车」，同时关闭该订阅已开启的家庭收款提醒（保留提前天数）；后续重新开启拼车**不会**自动恢复家庭收款提醒，需前往订阅页手动打开。
+- **外发 Webhook 响应丢失重试**：定时提醒在收到对端 HTTP 2xx 响应后才提交 `reminded_for`、日志与游标；若对端已收到请求但响应超时或网络中断丢失，Worker 会记失败并进入 30 分钟冷却，窗口内冷却结束后的重试**可能重复发送**。
+
+### 拼车 Cron 调度契约
+
+- **统一预算与资源日志**：`apps/worker/src/cron.ts` 的 `runCronTick` 在共享同一 `CronBudget`（单 tick 上限 50 SQL / 50 外发请求）下执行上游任务与拼车提醒，并在每次 tick 结束时统一输出全 tick 资源日志 `cron_tick_resources`（同时保留上游 `cron_resources`）。
+- **奇偶分钟防饥饿**：偶数分钟上游优先、奇数分钟拼车优先；任一侧故障相互隔离。
+- **维护模式与未启用库**：`RENEWLET_MAINTENANCE_MODE === "true"` 时不调度、不外发、不写 D1；全新库未建拼车表时仅做 1 次 `sqlite_master` 探测即返回 `uninitialized`（不写 DDL）；旧库已有 6 张拼车表升级后首次 Cron 触发时按预算自动补齐第 7 张 `carpool_reminder_progress`、`carpool_notification_log.kind` 与索引。
+- **窗口、批量、幂等与清理**：仅在用户本地 `09:00–09:59` 窗口提醒，按最久未服务公平轮转，单 tick 至多处理 1 位用户 1 批（≤ 20 人），发前硬性预留提交 SQL 与外发额度；发送成功后同一 D1 原子批次提交租约守卫、乐观并发 `reminded_for`、日志与游标，失败仅写 `kind='reminder'` 失败日志并进入 30 分钟冷却（保留窗口内游标）；剩余预算充足时限量回收孤儿行（每表每 tick ≤ 50 行）。
 
 ---
 
-## 8. 约定与坑
+## 8. xufei 专用验收与备份恢复注意事项
+
+### 合并前本地验收（离线，不触碰远端 D1 / 不发真实通知）
+
+- **守卫检查**：`pnpm check:file-lines`（手写文件 ≤ 800 行）、`pnpm check:route-parity`、`pnpm check:deploy`（含离线同步回放 `scripts/sync-renewlet-upstream-replay.test.mjs`）。
+- **Cloudflare 类型与 Worker 真实单测**：`pnpm check:cloudflare`（已包含 `@renewlet/cloudflare` 非性能单测，覆盖普通订阅与续订、0040→0048 本地合成迁移演练 `upgrade-migration.test.ts`、拼车路由/并发写入/定时提醒与全 tick 资源计数 `reminders*.test.ts`）。
+- **Web 与共享包单测**：`pnpm --filter @renewlet/shared test:run`、`pnpm --filter @renewlet/client test:run`（含拼车前端单测与 2 个按需加载弹窗 loader 单测）。
+- **Cloudflare 离线构建与预算校验（不部署）**：`pnpm build:cloudflare`（执行前端构建、CSP 与 `check-client-bundle-budget.mjs` 压缩预算校验，并对 Worker 运行 `wrangler deploy --dry-run`，不会部署到远端）。
+- **本地隔离独立 Playwright E2E（如需跑浏览器验收）**：仅使用 `e2e/cloudflare-check/playwright.carpool.config.ts` 指向本地回环 HTTP 站点，严禁指向生产或远端 Cloudflare 站点：
+  - 用例发现（零凭据依赖）：`pnpm exec playwright test -c e2e/cloudflare-check/playwright.carpool.config.ts --list`
+  - 本地隔离执行：`RENEWLET_E2E_BASE_URL=http://127.0.0.1:8787 RENEWLET_E2E_EMAIL=<local-test-email> RENEWLET_E2E_PASSWORD=<local-test-password> pnpm exec playwright test -c e2e/cloudflare-check/playwright.carpool.config.ts`（可选 `RENEWLET_E2E_WRITE_SCOPE=readonly` 跳过合成写删用例）。
+
+### 备份、升级与回退红线
+
+- **普通应用导出 / 云备份不含拼车自定义表**：Renewlet 的浏览器导入/导出与 WebDAV/S3 云备份（`renewlet-export` v1）仅导出上游表数据（`subscriptions` 及其基础 `cost_sharing_json`、`settings`、`customConfig`、`exchangeRateSnapshots`、私有图标资产），**不包含**任何 `carpool_*` 自定义表（旧库已有的 6 张拼车表及升级后新增的第 7 张 `carpool_reminder_progress`）。
+- **升级前必须先做完整 D1 SQL 导出**：任何远端升级或排他迁移前，先按 `docs/cloudflare-workers-deploy.zh-CN.md` 执行 `wrangler d1 export` 导出完整 D1（涵盖上游表与当前库中已有的全部 `carpool_*` 表——旧库为 6 张，升级后由懒迁移/Cron 补齐第 7 张 `carpool_reminder_progress`），并妥善保存部署编排器记录的 D1 Time Travel `bookmark` 与旧 Worker `version-id`。
+- **排他迁移后禁止单独回退 Worker**：包含 `_exclusive_` 排他迁移（如 0041/0044/0045/0046）或派生状态回填（v5）的升级落库后，**严禁**在 Cloudflare 控制台或 CLI 中单独回滚 Worker 版本而不恢复 D1；如需回退，必须先审查 checkpoint 之后的所有写入，再使用统一的 `pnpm cloudflare:deploy:recover`（先切维护模式并排空后台任务，D1 restore 成功后才回滚 Worker 与触发器；或用升级前完整 SQL 导出重建替代 D1 后按同一维护优先流程切换）。
+
+---
+
+## 9. 约定与坑
 
 - **不要**把密钥写进 `wrangler.jsonc` 的 `vars`（`check:deploy` 守卫会拦）；密钥用 Cloudflare Secrets。
 - **不要**改上游的 i18n `.po` 目录（有 `i18n:check` 守卫）；自定义栏目的文案先用内置字符串。

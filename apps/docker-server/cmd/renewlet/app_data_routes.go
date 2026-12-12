@@ -19,6 +19,7 @@ import (
 
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/router"
 )
 
 type settingsResponse struct {
@@ -30,7 +31,16 @@ type customConfigResponse struct {
 	Config customConfigPayload `json:"config"`
 }
 
-type subscriptionCursorPayload struct {
+type publicSubscriptionCursorPayload struct {
+	CreatedAt string `json:"createdAt"`
+	ID        string `json:"id"`
+}
+
+type privateSubscriptionCursorPayload struct {
+	Version   int    `json:"v"`
+	AsOf      string `json:"asOf"`
+	Pinned    int    `json:"pinned"`
+	Inactive  int    `json:"inactive"`
 	CreatedAt string `json:"createdAt"`
 	ID        string `json:"id"`
 }
@@ -65,37 +75,6 @@ type assetInUseDetails struct {
 	PaymentMethodIconCount int64 `json:"paymentMethodIconCount"`
 }
 
-type subscriptionWriteRequest struct {
-	Name                         optionalJSONField[string]                 `json:"name"`
-	Logo                         optionalJSONField[string]                 `json:"logo"`
-	Price                        optionalJSONField[string]                 `json:"price"`
-	Currency                     optionalJSONField[string]                 `json:"currency"`
-	BillingCycle                 optionalJSONField[string]                 `json:"billingCycle"`
-	CustomDays                   optionalJSONField[int]                    `json:"customDays"`
-	CustomCycleUnit              optionalJSONField[string]                 `json:"customCycleUnit"`
-	OneTimeTermCount             optionalJSONField[int]                    `json:"oneTimeTermCount"`
-	OneTimeTermUnit              optionalJSONField[string]                 `json:"oneTimeTermUnit"`
-	Category                     optionalJSONField[string]                 `json:"category"`
-	Status                       optionalJSONField[string]                 `json:"status"`
-	Pinned                       optionalJSONField[bool]                   `json:"pinned"`
-	PublicHidden                 optionalJSONField[bool]                   `json:"publicHidden"`
-	PaymentMethod                optionalJSONField[string]                 `json:"paymentMethod"`
-	StartDate                    optionalJSONField[string]                 `json:"startDate"`
-	NextBillingDate              optionalJSONField[string]                 `json:"nextBillingDate"`
-	AutoRenew                    optionalJSONField[bool]                   `json:"autoRenew"`
-	AutoCalculateNextBillingDate optionalJSONField[bool]                   `json:"autoCalculateNextBillingDate"`
-	TrialEndDate                 optionalJSONField[string]                 `json:"trialEndDate"`
-	Website                      optionalJSONField[string]                 `json:"website"`
-	Notes                        optionalJSONField[string]                 `json:"notes"`
-	Tags                         optionalJSONField[[]string]               `json:"tags"`
-	ReminderDays                 optionalJSONField[int]                    `json:"reminderDays"`
-	RepeatReminderEnabled        optionalJSONField[bool]                   `json:"repeatReminderEnabled"`
-	RepeatReminderInterval       optionalJSONField[string]                 `json:"repeatReminderInterval"`
-	RepeatReminderWindow         optionalJSONField[string]                 `json:"repeatReminderWindow"`
-	CostSharing                  optionalJSONField[map[string]interface{}] `json:"costSharing"`
-	Extra                        optionalJSONField[map[string]interface{}] `json:"extra"`
-}
-
 type optionalJSONField[T any] struct {
 	Set   bool
 	Null  bool
@@ -120,7 +99,14 @@ func handleSettingsRead(app core.App, e *core.RequestEvent) error {
 	if err != nil {
 		return e.InternalServerError(serverText(locale, "common.internalError"), err)
 	}
-	return apiSuccessJSON(e, http.StatusOK, newSettingsResponse(settings))
+	return respondSettings(e, settings)
+}
+
+func respondSettings(e *core.RequestEvent, settings appSettings) error {
+	return apiSuccessJSON(e, http.StatusOK, settingsResponse{
+		Settings:     publicAppSettings{appSettings: settings, includeEmailCopy: e.Request.URL.Query().Get("include") == "emailCopy"},
+		SecretStatus: appSettingsSecretStatus(settings),
+	})
 }
 
 func handleSettingsUpdate(app core.App, e *core.RequestEvent) error {
@@ -131,27 +117,26 @@ func handleSettingsUpdate(app core.App, e *core.RequestEvent) error {
 		return e.BadRequestError(validationErrorMessage(locale, "common.invalidRequestBody", err), err)
 	}
 
-	record, current, err := settingsRecordOrDefault(app, e.Auth.Id)
-	if err != nil {
-		return e.InternalServerError(serverText(locale, "common.internalError"), err)
-	}
-
-	next, err := mergeSettingsRequest(current, raw, locale)
-	if err != nil {
-		return e.BadRequestError(validationErrorMessage(locale, "common.invalidRequestBody", err), err)
-	}
-	if err := demoModePolicy.RejectSettingsSecretMutation(e, current, next); err != nil {
-		return err
-	}
-	if err := rejectInstalledTelegramBotSettingsChange(app, e.Auth.Id, current, next); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return e.InternalServerError(serverText(locale, "common.internalError"), err)
-		}
-		return e.BadRequestError(serverText(locale, "common.invalidRequestParameters"), err)
-	}
 	var saved appSettings
-	var validationErr error
+	// 读取和合并与写入共用事务，旧页面保存预算时也能保留另一请求刚提交的邮件文案。
 	err = app.RunInTransaction(func(txApp core.App) error {
+		record, current, err := settingsRecordOrDefault(txApp, e.Auth.Id)
+		if err != nil {
+			return err
+		}
+		next, err := mergeSettingsRequest(current, raw, locale)
+		if err != nil {
+			return e.BadRequestError(validationErrorMessage(locale, "common.invalidRequestBody", err), err)
+		}
+		if err := demoModePolicy.RejectSettingsSecretMutation(e, current, next); err != nil {
+			return err
+		}
+		if err := rejectInstalledTelegramBotSettingsChange(txApp, e.Auth.Id, current, next); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			return e.BadRequestError(serverText(locale, "common.invalidRequestParameters"), err)
+		}
 		if record == nil {
 			record, err = createSettingsRecord(txApp, e.Auth.Id, next)
 			if err != nil {
@@ -160,8 +145,7 @@ func handleSettingsUpdate(app core.App, e *core.RequestEvent) error {
 		} else {
 			record.Set("settings", next)
 			if err := txApp.Save(record); err != nil {
-				validationErr = err
-				return err
+				return e.BadRequestError(validationErrorMessage(locale, "common.invalidRequestBody", err), err)
 			}
 		}
 		if costSharingScheduleSettingsChanged(current, next) {
@@ -178,12 +162,13 @@ func handleSettingsUpdate(app core.App, e *core.RequestEvent) error {
 		return err
 	})
 	if err != nil {
-		if validationErr != nil {
-			return e.BadRequestError(validationErrorMessage(locale, "common.invalidRequestBody", validationErr), validationErr)
+		var apiErr *router.ApiError
+		if errors.As(err, &apiErr) {
+			return apiErr
 		}
 		return e.InternalServerError(serverText(locale, "common.internalError"), err)
 	}
-	return apiSuccessJSON(e, http.StatusOK, newSettingsResponse(saved))
+	return respondSettings(e, saved)
 }
 
 func subscriptionScheduleSettingsChanged(before appSettings, after appSettings) bool {
@@ -266,28 +251,6 @@ func handleSubscriptionCreate(app core.App, e *core.RequestEvent) error {
 		return e.BadRequestError(validationErrorMessage(locale, "common.invalidRequestBody", err), err)
 	}
 	return apiSuccessJSON(e, http.StatusCreated, subscriptionResponse{Subscription: subscriptionAPIFromRecord(record)})
-}
-
-func handleSubscriptionUpdate(app core.App, e *core.RequestEvent) error {
-	locale := requestLocale(e.Request)
-	body, err := decodeStrictJSON[subscriptionWriteRequest](e.Request, locale)
-	if err != nil {
-		return e.BadRequestError(validationErrorMessage(locale, "common.invalidRequestBody", err), err)
-	}
-	if !body.HasChanges() {
-		return e.BadRequestError(serverText(locale, "common.invalidRequestParameters"), nil)
-	}
-	record, err := findOwnedSubscription(app, e)
-	if err != nil {
-		return e.NotFoundError(serverText(locale, "subscription.notFound"), err)
-	}
-	if err := applySubscriptionWriteRequest(record, body, false); err != nil {
-		return e.BadRequestError(validationErrorMessage(locale, "common.invalidRequestBody", err), err)
-	}
-	if err := app.Save(record); err != nil {
-		return e.BadRequestError(validationErrorMessage(locale, "common.invalidRequestBody", err), err)
-	}
-	return apiSuccessJSON(e, http.StatusOK, subscriptionResponse{Subscription: subscriptionAPIFromRecord(record)})
 }
 
 func handleSubscriptionDelete(app core.App, e *core.RequestEvent) error {
@@ -463,16 +426,10 @@ func findOwnedSubscription(app core.App, e *core.RequestEvent) (*core.Record, er
 	)
 }
 
-func (r subscriptionWriteRequest) HasChanges() bool {
-	return r.Name.Set || r.Logo.Set || r.Price.Set || r.Currency.Set || r.BillingCycle.Set || r.CustomDays.Set ||
-		r.CustomCycleUnit.Set || r.OneTimeTermCount.Set || r.OneTimeTermUnit.Set || r.Category.Set || r.Status.Set ||
-		r.Pinned.Set || r.PublicHidden.Set || r.PaymentMethod.Set || r.StartDate.Set || r.NextBillingDate.Set ||
-		r.AutoRenew.Set || r.AutoCalculateNextBillingDate.Set || r.TrialEndDate.Set || r.Website.Set || r.Notes.Set ||
-		r.Tags.Set || r.ReminderDays.Set || r.RepeatReminderEnabled.Set || r.RepeatReminderInterval.Set ||
-		r.RepeatReminderWindow.Set || r.CostSharing.Set || r.Extra.Set
-}
-
 func applySubscriptionWriteRequest(record *core.Record, body subscriptionWriteRequest, create bool) error {
+	if err := applySubscriptionBalanceWrite(record, body.Balance, body.BalanceCurrency); err != nil {
+		return err
+	}
 	if err := setStringRecordField(record, "name", body.Name, create, false, true); err != nil {
 		return err
 	}
@@ -698,8 +655,8 @@ func parsePositiveQueryInt(value string, fallback int, min int, max int) (int, e
 	return parsed, nil
 }
 
-func parseSubscriptionCursorPayload(value string) (subscriptionCursorPayload, error) {
-	var cursor subscriptionCursorPayload
+func parsePublicSubscriptionCursorPayload(value string) (publicSubscriptionCursorPayload, error) {
+	var cursor publicSubscriptionCursorPayload
 	data, err := base64.StdEncoding.DecodeString(value)
 	if err != nil {
 		return cursor, err
@@ -713,14 +670,51 @@ func parseSubscriptionCursorPayload(value string) (subscriptionCursorPayload, er
 	return cursor, nil
 }
 
-func encodeSubscriptionCursor(record *core.Record) string {
-	cursor := subscriptionCursorPayload{
+func encodePublicSubscriptionCursor(record *core.Record) string {
+	cursor := publicSubscriptionCursorPayload{
 		// PocketBase filter 按 DefaultDateLayout 字符串比较 DateTime；cursor 不能使用对外 API 的 RFC3339 展示格式。
 		CreatedAt: record.GetDateTime("created").String(),
 		ID:        record.Id,
 	}
 	data, _ := json.Marshal(cursor)
 	return base64.StdEncoding.EncodeToString(data)
+}
+
+func parsePrivateSubscriptionCursorPayload(value string) (privateSubscriptionCursorPayload, error) {
+	var wire struct {
+		Version   int    `json:"v"`
+		AsOf      string `json:"asOf"`
+		Pinned    *int   `json:"pinned"`
+		Inactive  *int   `json:"inactive"`
+		CreatedAt string `json:"createdAt"`
+		ID        string `json:"id"`
+	}
+	data, err := base64.RawURLEncoding.DecodeString(value)
+	if err != nil {
+		return privateSubscriptionCursorPayload{}, err
+	}
+	if err := decodeStrictJSONBytesInto(data, &wire, defaultAppLocale, false); err != nil {
+		return privateSubscriptionCursorPayload{}, err
+	}
+	if wire.Version != 1 || !isValidDateOnly(wire.AsOf) || wire.Pinned == nil || wire.Inactive == nil ||
+		(*wire.Pinned != 0 && *wire.Pinned != 1) || (*wire.Inactive != 0 && *wire.Inactive != 1) ||
+		strings.TrimSpace(wire.CreatedAt) == "" || strings.TrimSpace(wire.ID) == "" {
+		return privateSubscriptionCursorPayload{}, errors.New("invalid private subscription cursor")
+	}
+	return privateSubscriptionCursorPayload{
+		Version: wire.Version, AsOf: wire.AsOf, Pinned: *wire.Pinned, Inactive: *wire.Inactive,
+		CreatedAt: wire.CreatedAt, ID: wire.ID,
+	}, nil
+}
+
+func encodePrivateSubscriptionCursor(row subscriptionListIndexRow, asOf string) string {
+	// 私有列表冻结 asOf 并携带全部排序键；Public API 继续使用独立的旧 cursor，避免机器调用契约被 UI 排序演进污染。
+	cursor := privateSubscriptionCursorPayload{
+		Version: 1, AsOf: asOf, Pinned: row.Pinned, Inactive: row.Inactive,
+		CreatedAt: row.CreatedAt, ID: row.SubscriptionID,
+	}
+	data, _ := json.Marshal(cursor)
+	return base64.RawURLEncoding.EncodeToString(data)
 }
 
 func uploadedAssetItemFromRecord(record *core.Record) uploadedAssetItem {

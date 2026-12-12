@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import {
   notificationScheduleFixtures,
+  aiRecognitionNormalizationFixtures,
   outboundUrlPolicyFixtures,
   subscriptionCollectionContractFixture,
   subscriptionNormalizationFixtures,
@@ -18,12 +19,16 @@ describe("contract fixtures", () => {
     expect(subscriptionNormalizationFixtures.length).toBeGreaterThan(0);
   });
 
+  it("loads AI recognition normalization fixtures", () => {
+    expect(aiRecognitionNormalizationFixtures.length).toBeGreaterThan(0);
+  });
+
   it("loads outbound URL policy fixtures", () => {
     expect(outboundUrlPolicyFixtures.length).toBeGreaterThan(0);
   });
 
   it("loads subscription performance fixtures", () => {
-    expect(subscriptionPerformanceFixture.scenarios.map(({ size }) => size)).toEqual([10, 100, 1000]);
+    expect(subscriptionPerformanceFixture.scenarios.map(({ size }) => size)).toEqual([10, 100, 1000, 5000]);
   });
 
   it("loads the subscription collection boundary fixture", () => {

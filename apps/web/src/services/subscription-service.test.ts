@@ -19,19 +19,16 @@ type ApiFetchMock = (url: string, schema: unknown, init?: RequestInit) => Promis
 
 const mocks = vi.hoisted(() => ({
   apiFetch: vi.fn<ApiFetchMock>(),
-  getCurrentUserId: vi.fn(() => "user_1"),
+  getProductCurrentUserId: vi.fn(() => "user_1"),
 }));
 
 vi.mock("@/lib/api-client", () => ({
   apiFetch: mocks.apiFetch,
 }));
 
-vi.mock("@/lib/pocketbase", () => ({
-  pb: {
-    lang: "zh-CN",
-    beforeSend: undefined,
-  },
-  getCurrentUserId: mocks.getCurrentUserId,
+vi.mock("@/services/product-session", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/services/product-session")>(),
+  getProductCurrentUserId: mocks.getProductCurrentUserId,
 }));
 
 const legacyPocketBaseRow = {
@@ -138,7 +135,7 @@ function formSubmission(overrides: Partial<RecurringFormSubmission> = {}): Recur
 
 beforeEach(() => {
   mocks.apiFetch.mockReset();
-  mocks.getCurrentUserId.mockReturnValue("user_1");
+  mocks.getProductCurrentUserId.mockReturnValue("user_1");
 });
 
 describe("subscription service normalization", () => {
@@ -246,7 +243,7 @@ describe("subscription service API calls", () => {
       paymentMethod: ["paypal", "__none"],
       currency: ["USD"],
       status: "active",
-      renewal: "auto",
+      paymentType: "auto",
       nextBillingFrom: "2999-08-01",
       nextBillingTo: "2999-08-31",
       pinned: true,
@@ -256,7 +253,7 @@ describe("subscription service API calls", () => {
     });
 
     expect(mocks.apiFetch).toHaveBeenCalledWith(
-      "/api/app/subscriptions?limit=25&q=cursor&category=developer_tools&category=ai&tag=Team&billingCycle=monthly&paymentMethod=paypal&paymentMethod=__none&currency=USD&status=active&renewal=auto&nextBillingFrom=2999-08-01&nextBillingTo=2999-08-31&pinned=true&publicHidden=false&reminderMode=custom&repeatReminder=true",
+      "/api/app/subscriptions?limit=25&q=cursor&category=developer_tools&category=ai&tag=Team&billingCycle=monthly&paymentMethod=paypal&paymentMethod=__none&currency=USD&status=active&paymentType=auto&nextBillingFrom=2999-08-01&nextBillingTo=2999-08-31&pinned=true&publicHidden=false&reminderMode=custom&repeatReminder=true",
       expect.anything(),
       undefined,
     );
@@ -282,7 +279,7 @@ describe("subscription service API calls", () => {
     const changes = formSubmission();
 
     await subscriptionService.create({ ...changes, pinned: subscription.pinned, extra: subscription.extra });
-    await subscriptionService.update(subscription.id, changes);
+    await subscriptionService.update(subscription.id, { ...changes, source: { ...subscription, updatedAt: "2026-08-01T12:34:56Z" } });
 
     expect(mocks.apiFetch.mock.calls[0]?.[0]).toBe("/api/app/subscriptions");
     expect(mocks.apiFetch.mock.calls[0]?.[2]).toMatchObject({ method: "POST" });
@@ -330,6 +327,8 @@ describe("subscription service API calls", () => {
   it("renews with an explicit payload and deletes through the product API", async () => {
     mocks.apiFetch.mockResolvedValueOnce({ subscription: apiSubscription }).mockResolvedValueOnce({});
     const renewPayload = {
+      expectedNextBillingDate: "2026-02-01",
+      expectedUpdatedAt: "2026-01-01T00:00:00.000Z",
       mode: "continue",
       price: "15",
       currency: "USD",
@@ -346,4 +345,14 @@ describe("subscription service API calls", () => {
     expect(mocks.apiFetch.mock.calls[1]?.[0]).toBe("/api/app/subscriptions/sub_api");
     expect(mocks.apiFetch.mock.calls[1]?.[2]).toMatchObject({ method: "DELETE" });
   });
+});
+
+it("maps zero balance and emits paired clearing only for full form writes", async () => {
+  const subscription = fromApiSubscription({ ...apiSubscription, balance: "0", balanceCurrency: "EUR" });
+  expect(subscription).toMatchObject({ balance: "0", balanceCurrency: "EUR" });
+  expect(toSubscriptionUpdatePayload(subscription)).toMatchObject({ balance: "0", balanceCurrency: "EUR" });
+  expect(toSubscriptionUpdatePayload({ ...subscription, balance: undefined, balanceCurrency: undefined })).toMatchObject({ balance: null, balanceCurrency: null });
+  mocks.apiFetch.mockResolvedValueOnce({ subscription: apiSubscription });
+  await subscriptionService.patch(subscription.id, { pinned: true });
+  expect(mocks.apiFetch.mock.lastCall?.[2]?.body).toBe(JSON.stringify({ pinned: true }));
 });

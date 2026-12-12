@@ -1,17 +1,166 @@
+diff --git a/apps/worker/src/cron.ts b/apps/worker/src/cron.ts
+index 91522a0f..8d2a842f 100644
+--- a/apps/worker/src/cron.ts
++++ b/apps/worker/src/cron.ts
+@@ -8,10 +8,52 @@ import { collectCloudBackupStaging } from "./cloud-backup-staging";
+ import { planAutoRenewalPage } from "./subscription-renewal";
+ import { getSubscriptionSchedulerState } from "./subscription-scheduler-state";
+ import { addDays, dateOnlyInZone, scheduleOccurrence } from "./notification-schedule";
++import {
++  runCarpoolOrphanCleanupSafe,
++  runCarpoolReminderTickSafe,
++  shouldPrioritizeCarpool,
++  type CarpoolCronTickResult,
++} from "./custom/carpool/reminders";
+ import type { Env } from "./types";
+ 
+ export async function runCronTick(env: Env, now = new Date()): Promise<void> {
+   const budget = new CronBudget();
++  const carpoolFirst = shouldPrioritizeCarpool(now);
++  const summary: { upstreamPhase: string; carpoolOutcome: CarpoolCronTickResult["outcome"] | "skipped" } = {
++    upstreamPhase: "skipped",
++    carpoolOutcome: "skipped",
++  };
++  try {
++    await runCronTickWithBudget(env, now, budget, carpoolFirst, summary);
++  } finally {
++    // 全 tick 最终资源总计：在奇偶顺序、拼车提醒与孤儿行清理全部结束后发出，避免偶数分钟漏报或双计。
++    console.info("cron_tick_resources", {
++      event: "cron_tick_resources",
++      order: carpoolFirst ? "carpool_first" : "upstream_first",
++      upstreamPhase: summary.upstreamPhase,
++      carpoolOutcome: summary.carpoolOutcome,
++      ...budget.used,
++    });
++  }
++}
++
++async function runCronTickWithBudget(
++  env: Env,
++  now: Date,
++  budget: CronBudget,
++  carpoolFirst: boolean,
++  summary: { upstreamPhase: string; carpoolOutcome: CarpoolCronTickResult["outcome"] | "skipped" },
++): Promise<void> {
++  let carpoolSchemaReady = false;
++  if (carpoolFirst) {
++    const carpool = await runCarpoolReminderTickSafe(env, now, budget, { allowIdleOrphanCleanup: false });
++    carpoolSchemaReady = carpool.schemaReady;
++    summary.carpoolOutcome = carpool.outcome;
++    if (carpool.didWork) {
++      console.info("cron_resources", { event: "cron_resources", phase: "carpool", ...budget.used });
++      return;
++    }
++  }
+   const progressEnv = { ...env, DB: budget.database(env.DB) };
+   // 业务不能花掉释放租约/提交进度的三条SQL（含provider游标）；外发前另行预留完整结果所需语句。
+   const businessEnv = { ...env, DB: budget.database(env.DB, 3) };
+@@ -25,42 +67,51 @@ export async function runCronTick(env: Env, now = new Date()): Promise<void> {
+     }
+     await enqueueDueCronAccounts(progressEnv, now);
+     claim = await claimCronAccount(progressEnv, now);
+-    if (!claim) return;
+-    const settings = appSettingsSchema.parse({
+-      ...await getSettings(businessEnv, claim.user_id),
+-      timezone: claim.time_zone,
+-      notificationTimeLocal: claim.notification_time_local,
+-    });
+-    const scheduledAt = new Date(claim.scheduled_at_utc);
+-    if (claim.phase === "renewal") {
+-      const today = dateOnlyInZone(scheduledAt, settings.timezone);
+-      const state = await getSubscriptionSchedulerState(businessEnv, claim.user_id);
+-      const page = state.auto_renew_count > 0 && state.last_auto_renew_local_date !== today
+-        ? await planAutoRenewalPage(businessEnv, claim.user_id, settings, scheduledAt, claim.subscription_after_id, CRON_SUBSCRIPTION_PAGE_SIZE)
+-        : { complete: true, afterId: "", updated: 0, statements: [] };
+-      const statements = [cronClaimGuard(progressEnv, claim), ...page.statements];
+-      if (page.complete && state.auto_renew_count > 0) {
+-        const nextCheck = scheduleOccurrence(addDays(today, 1), "00:00", settings.timezone).scheduledInstantUtc;
+-        statements.push(progressEnv.DB.prepare(`UPDATE subscription_scheduler_state
+-          SET last_auto_renew_local_date = ?, next_auto_renew_check_at_utc = ?, updated_at = ? WHERE user_id = ?`)
+-          .bind(today, nextCheck, nowIso(), claim.user_id));
++    if (claim) {
++      const settings = appSettingsSchema.parse({
++        ...await getSettings(businessEnv, claim.user_id),
++        timezone: claim.time_zone,
++        notificationTimeLocal: claim.notification_time_local,
++      });
++      const scheduledAt = new Date(claim.scheduled_at_utc);
++      if (claim.phase === "renewal") {
++        const today = dateOnlyInZone(scheduledAt, settings.timezone);
++        const state = await getSubscriptionSchedulerState(businessEnv, claim.user_id);
++        const page = state.auto_renew_count > 0 && state.last_auto_renew_local_date !== today
++          ? await planAutoRenewalPage(businessEnv, claim.user_id, settings, scheduledAt, claim.subscription_after_id, CRON_SUBSCRIPTION_PAGE_SIZE)
++          : { complete: true, afterId: "", updated: 0, statements: [] };
++        const statements = [cronClaimGuard(progressEnv, claim), ...page.statements];
++        if (page.complete && state.auto_renew_count > 0) {
++          const nextCheck = scheduleOccurrence(addDays(today, 1), "00:00", settings.timezone).scheduledInstantUtc;
++          statements.push(progressEnv.DB.prepare(`UPDATE subscription_scheduler_state
++            SET last_auto_renew_local_date = ?, next_auto_renew_check_at_utc = ?, updated_at = ? WHERE user_id = ?`)
++            .bind(today, nextCheck, nowIso(), claim.user_id));
++        }
++        // 续订未完成时保留当前阶段；重启只重做未提交的页，不让旧账期进入通知或备份。
++        statements.push(cronCheckpoint(progressEnv, claim, page.complete ? "notification" : "renewal", page.afterId));
++        await progressEnv.DB.batch(statements);
++      } else if (claim.phase === "notification") {
++        const result = await runScheduledForUser(businessEnv, claim.user_id, scheduledAt, { settings, leaseNow: now, budget });
++        await progressEnv.DB.batch([cronClaimGuard(progressEnv, claim), cronCheckpoint(progressEnv, claim, result.outcome === "settled" ? "webdav" : "notification")]);
++      } else {
++        const settled = await runScheduledCloudBackupForUser(businessEnv, claim.user_id, claim.phase, scheduledAt, now, settings, budget, progressEnv.DB);
++        const next = settled ? (claim.phase === "webdav" ? "s3" : "complete") : claim.phase;
++        await progressEnv.DB.batch([cronClaimGuard(progressEnv, claim), cronCheckpoint(progressEnv, claim, next)]);
+       }
+-      // 续订未完成时保留当前阶段；重启只重做未提交的页，不让旧账期进入通知或备份。
+-      statements.push(cronCheckpoint(progressEnv, claim, page.complete ? "notification" : "renewal", page.afterId));
+-      await progressEnv.DB.batch(statements);
+-    } else if (claim.phase === "notification") {
+-      const result = await runScheduledForUser(businessEnv, claim.user_id, scheduledAt, { settings, leaseNow: now, budget });
+-      await progressEnv.DB.batch([cronClaimGuard(progressEnv, claim), cronCheckpoint(progressEnv, claim, result.outcome === "settled" ? "webdav" : "notification")]);
+-    } else {
+-      const settled = await runScheduledCloudBackupForUser(businessEnv, claim.user_id, claim.phase, scheduledAt, now, settings, budget, progressEnv.DB);
+-      const next = settled ? (claim.phase === "webdav" ? "s3" : "complete") : claim.phase;
+-      await progressEnv.DB.batch([cronClaimGuard(progressEnv, claim), cronCheckpoint(progressEnv, claim, next)]);
+     }
+   } catch (error) {
+     // 平台日志只记录固定阶段和错误类型；provider正文、账号配置和密钥不进入Cron诊断。
+     console.error("scheduled_phase_failed", { event: "scheduled_phase_failed", phase: claim?.phase ?? "claim", error: { name: error instanceof Error ? error.name : "Error" } });
+     if (claim) await releaseCronClaim(progressEnv, claim);
+   } finally {
+-    console.info("cron_resources", { event: "cron_resources", phase: claim?.phase ?? "idle", ...budget.used });
++    summary.upstreamPhase = claim?.phase ?? "idle";
++    console.info("cron_resources", { event: "cron_resources", phase: summary.upstreamPhase, ...budget.used });
++  }
++  if (!carpoolFirst) {
++    const carpool = await runCarpoolReminderTickSafe(env, now, budget, { allowIdleOrphanCleanup: true });
++    summary.carpoolOutcome = carpool.outcome;
++  } else if (carpoolSchemaReady) {
++    // carpoolFirst 检查时没有待发提醒，已让位给上游；上游结束后若预算充足再顺带限量回收孤儿行。
++    await runCarpoolOrphanCleanupSafe(env, budget);
+   }
+ }
 diff --git a/apps/worker/src/index.ts b/apps/worker/src/index.ts
-index 7f67c1e2..a81122f3 100644
+index 02acd9cf..efe86729 100644
 --- a/apps/worker/src/index.ts
 +++ b/apps/worker/src/index.ts
-@@ -104,6 +104,8 @@ import { systemRestart, systemUpdate, systemUpdateStatus, systemVersion } from "
- import { errorResponse, methodNotAllowed, requestLocale, requireSameOriginUnsafe, successJson, toResponse, type AppLocale } from "./http";
+@@ -105,6 +105,7 @@ import { systemRestart, systemUpdate, systemUpdateStatus, systemVersion } from "
+ import { errorResponse, HttpError, methodNotAllowed, requestLocale, requireSameOriginUnsafe, successJson, toResponse, type AppLocale } from "./http";
  import { serverText } from "./server-i18n";
  import type { Env } from "./types";
 +import { registerCarpoolRoutes } from "./custom/carpool/routes";
-+import { runCarpoolReminders } from "./custom/carpool/reminders";
  
  type AppBindings = {
    Bindings: Env;
-@@ -148,6 +150,9 @@ app.notFound((context) => {
+@@ -134,8 +135,8 @@ const app = newAppRouter();
+ app.use("*", async (context, next) => {
+   // locale 必须在全局 middleware 设置，404/405/onError 这类未进入业务 handler 的响应也依赖它。
+   context.set("locale", requestLocale(context.req.raw));
+-  // CSRF 的同源检查只约束浏览器产品 API；Public API、Telegram、ICS 和 Cron 都有自己的 bearer/secret 边界。
+-  if (context.req.path.startsWith("/api/app/")) {
++  // CSRF 的同源检查只约束浏览器产品 API（含二次开发拼车 API）；Public API、Telegram、ICS 和 Cron 都有自己的 bearer/secret 边界。
++  if (context.req.path.startsWith("/api/app/") || context.req.path.startsWith("/api/custom/carpool/")) {
+     requireSameOriginUnsafe(context.req.raw, context.get("locale"));
+   }
+   await next();
+@@ -149,6 +150,9 @@ app.notFound((context) => {
    return errorResponse(404, serverText(locale, "common.notFound"), "NOT_FOUND");
  });
  
@@ -21,21 +170,13 @@ index 7f67c1e2..a81122f3 100644
  defineRoute(app, "/calendar/renewals.ics", {
    GET: (context) => calendarFeedIcs(context.req.raw, context.env),
  });
-@@ -391,6 +396,9 @@ export function workerProductRouteManifest(): RuntimeRouteManifestEntry[] {
+@@ -406,6 +410,9 @@ export function workerProductRouteManifest(): RuntimeRouteManifestEntry[] {
      const method = route.method.toUpperCase();
      if (!isRouteMethod(method)) continue;
      const path = normalizeRuntimeRoutePath(route.path);
-+    // 二次开发路由（/api/custom/*）不进产品路由对等清单：该清单用于 Worker 与 Go 两套产品运行时对账，
-+    // 自定义功能只存在于 Worker 侧，收进来会被 check:route-parity 判成「Go 端缺失」。
-+    if (path.startsWith("/api/custom/")) continue;
++    // 二次开发拼车路由（/api/custom/carpool/*）不进产品路由对等清单：该清单用于 Worker 与 Go 两套产品运行时对账，
++    // 自定义拼车接口只存在于 Worker 侧，收进来会被 check:route-parity 判成「Go 端缺失」。
++    if (path.startsWith("/api/custom/carpool/")) continue;
      const methods = methodsByPath.get(path) ?? new Set<RouteMethod>();
      methods.add(method);
      methodsByPath.set(path, methods);
-@@ -414,6 +422,7 @@ async function runScheduledTasks(env: Env): Promise<void> {
-   await runScheduledPhase("auto_renew_subscriptions", () => renewAutoSubscriptionsForAllUsers(env));
-   await runScheduledPhase("notifications", () => runScheduledNotifications(env));
-   await runScheduledPhase("cloud_backups", () => runDueCloudBackups(env));
-+  await runScheduledPhase("carpool_reminders", () => runCarpoolReminders(env));
- }
- 
- async function runScheduledPhase(phase: string, task: () => Promise<unknown>): Promise<void> {

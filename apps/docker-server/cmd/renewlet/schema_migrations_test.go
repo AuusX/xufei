@@ -5,6 +5,7 @@ package main
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -83,6 +84,157 @@ func TestSubscriptionDerivedSchemaRejectsMissingStatsChecks(t *testing.T) {
 	}
 	if current {
 		t.Fatal("stats table without non-negative and status-sum checks must be rebuilt")
+	}
+}
+
+func TestEnsureSchemaUpgradesHistoricalPaymentTypesAndRebuildsDerivedState(t *testing.T) {
+	app := newSchemaTestApp(t)
+	if err := ensureSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	user := createSchemaTestUser(t, app, "schema-payment-type-upgrade@example.com")
+	auto := createSchemaTestSubscriptionNoValidate(t, app, user.Id, map[string]interface{}{
+		"name": "Historical Auto Plan", "price": "12", "autoRenew": true,
+		"startDate": "2026-07-27", "nextBillingDate": "2026-08-27",
+	})
+	manual := createSchemaTestSubscriptionNoValidate(t, app, user.Id, map[string]interface{}{
+		"name": "Historical Manual Plan", "price": "30", "autoRenew": false,
+		"startDate": "2026-07-20", "nextBillingDate": "2026-08-20",
+	})
+	buyout := createSchemaTestSubscriptionNoValidate(t, app, user.Id, map[string]interface{}{
+		"name": "Historical Lifetime License", "price": "199", "billingCycle": "one-time",
+		"oneTimeTermCount": 0, "oneTimeTermUnit": "", "autoRenew": false, "autoCalculateNextBillingDate": false,
+		"startDate": "2026-08-10", "nextBillingDate": "2026-08-10",
+	})
+	fixed := createSchemaTestSubscriptionNoValidate(t, app, user.Id, map[string]interface{}{
+		"name": "Historical Fixed Service", "price": "180", "billingCycle": "one-time",
+		"oneTimeTermCount": 6, "oneTimeTermUnit": "month", "autoRenew": false, "autoCalculateNextBillingDate": false,
+		"startDate": "2026-02-15", "nextBillingDate": "2026-08-15",
+	})
+	trial := createSchemaTestSubscriptionNoValidate(t, app, user.Id, map[string]interface{}{
+		"name": "Historical Trial", "price": "24", "status": "trial", "autoRenew": true,
+		"startDate": "2026-07-01", "nextBillingDate": "2026-12-01", "trialEndDate": "2026-08-20",
+	})
+
+	type factSnapshot struct {
+		ID               string `db:"id"`
+		Price            string `db:"price"`
+		BillingCycle     string `db:"billingCycle"`
+		StartDate        string `db:"startDate"`
+		NextBillingDate  string `db:"nextBillingDate"`
+		OneTimeTermCount int    `db:"oneTimeTermCount"`
+		OneTimeTermUnit  string `db:"oneTimeTermUnit"`
+		AutoRenew        bool   `db:"autoRenew"`
+	}
+	readFacts := func() []factSnapshot {
+		var rows []factSnapshot
+		if err := app.DB().NewQuery(`SELECT id, price, billingCycle, startDate, nextBillingDate,
+			oneTimeTermCount, oneTimeTermUnit, autoRenew
+			FROM subscriptions WHERE user = {:user} ORDER BY id`).
+			Bind(dbx.Params{"user": user.Id}).All(&rows); err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	factsBeforeUpgrade := readFacts()
+
+	if _, err := app.DB().NewQuery(`DELETE FROM ` + schemaDataMigrationsTable + `
+		WHERE name = 'subscription_cycle_fields_v1'`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.DB().NewQuery("DROP TABLE subscription_list_index").Execute(); err != nil {
+		t.Fatal(err)
+	}
+	// 旧签名只用于模拟跳版本数据库；启动必须把整组派生缓存替换，不能在热路径兼容缺列表。
+	if _, err := app.DB().NewQuery(`CREATE TABLE subscription_list_index (
+		subscription_id TEXT PRIMARY KEY,
+		user_id TEXT NOT NULL,
+		billing_cycle TEXT NOT NULL,
+		next_billing_date TEXT NOT NULL,
+		created_at TEXT NOT NULL
+	)`).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.DB().NewQuery(`INSERT INTO subscription_list_index
+		(subscription_id, user_id, billing_cycle, next_billing_date, created_at)
+		VALUES ('stale-upgrade-row', {:user}, 'monthly', '1999-01-01', '')`).
+		Bind(dbx.Params{"user": user.Id}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ensureSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	if factsAfterUpgrade := readFacts(); !reflect.DeepEqual(factsAfterUpgrade, factsBeforeUpgrade) {
+		t.Fatalf("startup upgrade rewrote subscription facts:\nbefore=%#v\nafter=%#v", factsBeforeUpgrade, factsAfterUpgrade)
+	}
+	if current, err := subscriptionDerivedSchemaCurrent(app); err != nil || !current {
+		t.Fatalf("derived schema current=%v err=%v, want true nil", current, err)
+	}
+
+	assertFiltered := func(query subscriptionListQuery, expected ...string) {
+		t.Helper()
+		query.Limit = 10
+		rows, total, err := projectedSubscriptionPage(app, user.Id, query, "2026-08-25", subscriptionProjectionExactPage, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actual := make(map[string]bool, len(rows))
+		for _, id := range subscriptionProjectionIDs(rows) {
+			actual[id] = true
+		}
+		if total != int64(len(expected)) || len(actual) != len(expected) {
+			t.Fatalf("filtered projection total=%d ids=%#v, want %#v", total, actual, expected)
+		}
+		for _, id := range expected {
+			if !actual[id] {
+				t.Fatalf("filtered projection ids=%#v, missing %q", actual, id)
+			}
+		}
+	}
+	assertFiltered(subscriptionListQuery{PaymentType: "auto"}, auto.Id, trial.Id)
+	assertFiltered(subscriptionListQuery{PaymentType: "manual"}, manual.Id)
+	assertFiltered(subscriptionListQuery{PaymentType: "one-time-buyout"}, buyout.Id)
+	assertFiltered(subscriptionListQuery{PaymentType: "one-time-fixed-term"}, fixed.Id)
+	assertFiltered(subscriptionListQuery{
+		BillingCycles: []string{"one-time"}, PaymentType: "one-time-fixed-term",
+		NextBillingFrom: "2026-08-01", NextBillingTo: "2026-08-31",
+	}, fixed.Id)
+	assertFiltered(subscriptionListQuery{NextBillingFrom: "2026-08-01", NextBillingTo: "2026-08-31"}, auto.Id, manual.Id, fixed.Id, trial.Id)
+
+	type projectionSnapshot struct {
+		SubscriptionID   string `db:"subscription_id"`
+		BillingCycle     string `db:"billing_cycle"`
+		OneTimeTermCount int    `db:"one_time_term_count"`
+		AutoRenew        int    `db:"auto_renew"`
+		NextBillingDate  string `db:"next_billing_date"`
+	}
+	readProjection := func() []projectionSnapshot {
+		var rows []projectionSnapshot
+		if err := app.DB().NewQuery(`SELECT subscription_id, billing_cycle, one_time_term_count,
+			auto_renew, next_billing_date FROM subscription_list_index
+			WHERE user_id = {:user} ORDER BY subscription_id`).
+			Bind(dbx.Params{"user": user.Id}).All(&rows); err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	firstProjection := readProjection()
+	if len(firstProjection) != 5 {
+		t.Fatalf("rebuilt projection rows=%#v, want five facts and no stale row", firstProjection)
+	}
+	if applied, err := schemaDataMigrationApplied(app, "subscription_cycle_fields_v1"); err != nil || !applied {
+		t.Fatalf("cycle migration marker applied=%v err=%v, want true nil", applied, err)
+	}
+
+	if err := ensureSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	if secondProjection := readProjection(); !reflect.DeepEqual(secondProjection, firstProjection) {
+		t.Fatalf("second startup changed rebuilt projection:\nfirst=%#v\nsecond=%#v", firstProjection, secondProjection)
+	}
+	if factsAfterSecondStart := readFacts(); !reflect.DeepEqual(factsAfterSecondStart, factsBeforeUpgrade) {
+		t.Fatalf("second startup changed subscription facts: %#v", factsAfterSecondStart)
 	}
 }
 
@@ -166,6 +318,101 @@ func TestSchemaDataMigrationsBackfillSchedulerWithoutListProjection(t *testing.T
 	}
 	if projection.Count != 1 {
 		t.Fatalf("list projection count after lazy refresh = %d, want 1", projection.Count)
+	}
+}
+
+func TestCancelledNotificationSemanticsMigrationRebuildsRepeatDerivedState(t *testing.T) {
+	app := newSchemaTestApp(t)
+	if err := ensureCollectionsSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	user := createSchemaTestUser(t, app, "schema-cancelled-notification@example.com")
+	subscription := createSchemaTestSubscriptionNoValidate(t, app, user.Id, map[string]interface{}{
+		"name":                  "Cancelled Repeat",
+		"status":                "cancelled",
+		"repeatReminderEnabled": true,
+		"nextBillingDate":       "2026-08-27",
+	})
+	if err := runSchemaDataMigrations(app); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.DB().NewQuery(`INSERT INTO subscription_repeat_schedule (user_id, subscription_id, next_due_at_utc)
+		VALUES ({:user}, {:subscription}, '2026-08-24T12:00:00Z')`).Bind(dbx.Params{
+		"user": user.Id, "subscription": subscription.Id,
+	}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.DB().NewQuery(`UPDATE subscription_scheduler_states
+		SET repeatReminderCount = 1, nextRepeatNotificationDueAtUTC = '2026-08-24T12:00:00Z'
+		WHERE user = {:user}`).Bind(dbx.Params{"user": user.Id}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.DB().NewQuery(`DELETE FROM ` + schemaDataMigrationsTable + `
+		WHERE name = {:name}`).Bind(dbx.Params{"name": subscriptionCancelledNotificationSemanticsMigrationName}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runSchemaDataMigrations(app); err != nil {
+		t.Fatal(err)
+	}
+	var scheduleRow struct {
+		Count int `db:"count"`
+	}
+	if err := app.DB().NewQuery(`SELECT COUNT(*) AS count FROM subscription_repeat_schedule
+		WHERE user_id = {:user}`).Bind(dbx.Params{"user": user.Id}).One(&scheduleRow); err != nil {
+		t.Fatal(err)
+	}
+	if scheduleRow.Count != 0 {
+		t.Fatalf("cancelled repeat schedule count = %d, want 0", scheduleRow.Count)
+	}
+	var repeatRow struct {
+		Count int `db:"repeatReminderCount"`
+	}
+	if err := app.DB().NewQuery(`SELECT repeatReminderCount FROM subscription_scheduler_states
+		WHERE user = {:user}`).Bind(dbx.Params{"user": user.Id}).One(&repeatRow); err != nil {
+		t.Fatal(err)
+	}
+	if repeatRow.Count != 0 {
+		t.Fatalf("cancelled repeat aggregate count = %d, want 0", repeatRow.Count)
+	}
+	reloaded, err := app.FindRecordById("subscriptions", subscription.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.GetBool("repeatReminderEnabled") {
+		t.Fatal("migration changed the user's repeat reminder setting")
+	}
+}
+
+func TestCancelledNotificationSemanticsMigrationSkipsCleanUsers(t *testing.T) {
+	app := newSchemaTestApp(t)
+	if err := ensureCollectionsSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	user := createSchemaTestUser(t, app, "schema-cancelled-notification-clean@example.com")
+	createSchemaTestSubscriptionNoValidate(t, app, user.Id, map[string]interface{}{
+		"name":                  "Active Repeat",
+		"status":                "active",
+		"repeatReminderEnabled": true,
+		"nextBillingDate":       "2026-08-27",
+	})
+	if err := runSchemaDataMigrations(app); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.DB().NewQuery(`DELETE FROM ` + schemaDataMigrationsTable + `
+		WHERE name = {:name}`).Bind(dbx.Params{"name": subscriptionCancelledNotificationSemanticsMigrationName}).Execute(); err != nil {
+		t.Fatal(err)
+	}
+
+	operations, err := measureSubscriptionDBOperations(app, func() error {
+		return runSchemaDataMigrations(app)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 已经由旧 scheduler migration 收敛且没有 cancelled 漂移时，只写本次迁移账本，不能再次重建派生表。
+	if operations.DerivedWrites != 0 {
+		t.Fatalf("clean cancelled semantics migration rewrote derived state: %+v", operations)
 	}
 }
 

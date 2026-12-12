@@ -5,6 +5,7 @@ import { DEFAULT_CUSTOM_CONFIG, type CustomConfig } from "@/types/config";
 import { DEFAULT_SETTINGS, type AppSettings } from "@/types/subscription";
 import {
   applySettingsSecretUpdates,
+  appSettingsSchema,
   appSettingsSecretStatus,
   type SettingsSecretUpdates,
 } from "@renewlet/shared/schemas/settings";
@@ -42,7 +43,7 @@ const mocks = vi.hoisted(() => ({
   syncRemoteLocalePreference: vi.fn(),
   testConnection: vi.fn(),
   refetchNotificationHistory: vi.fn<() => Promise<void>>(),
-  publicStatusPageStatus: { data: { enabled: false, pageUrl: undefined as string | undefined, showPrices: false }, isLoading: false },
+  publicStatusPageStatus: { data: { enabled: false, pageUrl: undefined as string | undefined, showPrices: false, hideExpired: false, hideLifetime: false }, isLoading: false },
   createPublicStatusPageMutateAsync: vi.fn(),
   updatePublicStatusPageMutateAsync: vi.fn(),
   deletePublicStatusPageMutateAsync: vi.fn(),
@@ -56,12 +57,12 @@ const mocks = vi.hoisted(() => ({
   deleteTelegramBotCommandsIsPending: false,
   isCloudflareRuntime: false,
   accountIdentity: { email: "alice@example.com" as string | null, role: "admin", banned: false },
-  appStatus: { setupRequired: false, setupEnabled: true, demoMode: false, turnstile: { enabled: false, siteKey: "" }, isLoading: false },
+  appStatus: { status: "ready", data: { setupRequired: false, setupEnabled: true, demoMode: false, turnstile: { enabled: false, siteKey: "" } }, error: null, isLoading: false, isRefreshing: false, isReady: true, retry: vi.fn() },
   authSecurityController: { canManage: true, disabled: false, isLoading: false, isSaving: false, isClearingSecret: false, isTesting: false, secretConfigured: false, hasChanges: false, draft: { enabled: false, siteKey: "", secret: "" }, testDialogOpen: false, testDialogSiteKey: "", testResetSignal: 0, testError: undefined, setEnabled: vi.fn(), setSiteKey: vi.fn(), setSecret: vi.fn(), discard: vi.fn(), save: vi.fn(), clearSecret: vi.fn(), startTest: vi.fn(), handleTestDialogOpenChange: vi.fn(), handleTestTokenChange: vi.fn() },
 }));
 
 function settingsMutationResult(command: SettingsMutationCommand) {
-  const persisted = applySettingsSecretUpdates(command.patch, command.secretUpdates);
+  const persisted = applySettingsSecretUpdates(appSettingsSchema.parse(command.patch), command.secretUpdates);
   const secretStatus = appSettingsSecretStatus(persisted);
   mocks.remoteSecretStatus = secretStatus;
   return { settings: command.patch, secretStatus };
@@ -78,8 +79,8 @@ vi.mock("@/hooks/use-settings", () => ({
   useUpdateSettings: () => ({ mutateAsync: mocks.updateSettingsMutateAsync }),
 }));
 
-vi.mock("@/hooks/use-setup-status", () => ({
-  useSetupStatus: () => mocks.appStatus,
+vi.mock("@/hooks/use-app-status", () => ({
+  useAppStatus: () => mocks.appStatus,
 }));
 
 vi.mock("./use-auth-security-settings-controller", () => ({
@@ -91,6 +92,7 @@ vi.mock("@/hooks/use-report-exchange-rates", () => ({
     rates: {},
     activeProvider: "floatrates",
     loading: false,
+    isRefreshing: false,
     lastUpdated: null,
     refresh: mocks.refreshRates,
     error: null,
@@ -101,7 +103,7 @@ vi.mock("@/hooks/use-report-exchange-rates", () => ({
 
 vi.mock("@/hooks/use-subscriptions", () => ({
   useSubscriptionFacets: () => ({
-    data: { total: 0, categoryCounts: {}, tags: [], visibleCount: 0, hiddenCount: 0 },
+    data: { total: 0, categoryCounts: {}, tags: [], visibleCount: 0, hiddenCount: 0, expiredCount: 0, lifetimeCount: 0 },
     isPending: false,
     status: "success",
   }),
@@ -255,10 +257,10 @@ describe("useSettingsFormController monthly budget input", () => {
     mocks.telegramBotCommands = { data: undefined, isLoading: false, refetch: vi.fn().mockResolvedValue(undefined) };
     mocks.isCloudflareRuntime = false;
     mocks.accountIdentity = { email: "alice@example.com", role: "admin", banned: false };
-    mocks.appStatus = { setupRequired: false, setupEnabled: true, demoMode: false, turnstile: { enabled: false, siteKey: "" }, isLoading: false };
+    mocks.appStatus = { status: "ready", data: { setupRequired: false, setupEnabled: true, demoMode: false, turnstile: { enabled: false, siteKey: "" } }, error: null, isLoading: false, isRefreshing: false, isReady: true, retry: vi.fn() };
     mocks.updateSettingsMutateAsync.mockImplementation(async (command: SettingsMutationCommand) => settingsMutationResult(command));
     mocks.saveConfig.mockImplementation(async (config: CustomConfig) => config);
-    mocks.refreshRates.mockResolvedValue(undefined);
+    mocks.refreshRates.mockResolvedValue({ status: "succeeded", warning: null });
   });
 
   afterEach(() => {
@@ -351,3 +353,7 @@ describe("useSettingsFormController monthly budget input", () => {
     expect(result.current.hasUnsavedChanges).toBe(false);
   });
 });
+
+vi.mock("@/hooks/use-bulk-public-visibility", () => ({
+  useBulkPublicVisibility: () => ({ mutateAsync: vi.fn(), isPending: false }),
+}));

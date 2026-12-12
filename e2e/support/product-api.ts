@@ -1,4 +1,8 @@
 import { expect, type Page } from "@playwright/test";
+import {
+  publicStatusPageCreateResponseSchema,
+  publicStatusPageResponseSchema,
+} from "@renewlet/shared/schemas/public-status";
 
 type JsonObject = Record<string, unknown>;
 
@@ -12,6 +16,7 @@ export type ProductSubscriptionSeed = {
   paymentMethod?: string | null;
   startDate: string | null;
   nextBillingDate: string;
+  notes?: string;
   autoRenew?: boolean;
   autoCalculateNextBillingDate?: boolean;
   reminderDays?: number;
@@ -60,6 +65,17 @@ export async function productApiFetch(
   }, { requestPath: path, requestOptions: options });
 
   return result;
+}
+
+export async function ensurePublicStatusPage(page: Page) {
+  const statusResult = await productApiFetch(page, "/api/app/public-status-page");
+  expect(statusResult.ok, `read public status page: ${statusResult.status} ${statusResult.body}`).toBe(true);
+  const status = publicStatusPageResponseSchema.parse(statusResult.json).data.publicStatusPage;
+  if (status.enabled) return;
+
+  const createResult = await productApiFetch(page, "/api/app/public-status-page", { method: "POST", body: {} });
+  expect(createResult.ok, `create public status page: ${createResult.status} ${createResult.body}`).toBe(true);
+  publicStatusPageCreateResponseSchema.parse(createResult.json);
 }
 
 export async function createAdminManagedUser(
@@ -163,7 +179,7 @@ export async function createProductSubscriptionSeed(page: Page, seed: ProductSub
       publicHidden: false,
       trialEndDate: null,
       website: null,
-      notes: null,
+      notes: seed.notes ?? null,
       tags: seed.tags ?? [],
       reminderDays: seed.reminderDays ?? 3,
       repeatReminderEnabled: false,
@@ -175,4 +191,10 @@ export async function createProductSubscriptionSeed(page: Page, seed: ProductSub
   });
 
   expect(result.ok, `create subscription seed ${seed.name}: ${result.status} ${result.body}`).toBe(true);
+  const responseData = isRecord(result.json) && isRecord(result.json.data) ? result.json.data : null;
+  const subscription = responseData && isRecord(responseData.subscription) ? responseData.subscription : null;
+  if (!subscription || typeof subscription.id !== "string") {
+    throw new Error(`Invalid create subscription response: ${result.body}`);
+  }
+  return subscription.id;
 }

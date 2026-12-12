@@ -5,6 +5,7 @@ import { DEFAULT_SETTINGS, type AppSettings } from "@/types/subscription";
 import { BUILT_IN_ICON_PROVIDERS, type BuiltInIconProvider } from "@renewlet/shared/built-in-icons";
 import {
   applySettingsSecretUpdates,
+  appSettingsSchema,
   appSettingsSecretStatus,
   type SettingsSecretUpdates,
 } from "@renewlet/shared/schemas/settings";
@@ -16,6 +17,7 @@ import {
 } from "@/lib/theme-storage";
 import { useSettingsFormController } from "./use-settings-form-controller";
 import type { SettingsNotificationHistoryController } from "./use-notification-history";
+import type { AppStatusState } from "@/hooks/use-app-status";
 
 export const BASE_SETTINGS: AppSettings = {
   ...DEFAULT_SETTINGS,
@@ -54,6 +56,8 @@ const mocks = vi.hoisted(() => ({
   },
   updateSettingsMutateAsync: vi.fn<(command: SettingsMutationCommand) => Promise<unknown>>(),
   refreshRates: vi.fn(),
+  ratesLoading: false,
+  ratesRefreshing: false,
   remoteSettings: undefined as unknown,
   remoteSecretStatus: undefined as unknown,
   customConfig: undefined as unknown,
@@ -65,7 +69,7 @@ const mocks = vi.hoisted(() => ({
   syncRemoteLocalePreference: vi.fn(),
   testConnection: vi.fn(),
   refetchNotificationHistory: vi.fn<() => Promise<void>>(),
-  publicStatusPageStatus: { data: { enabled: false, pageUrl: undefined as string | undefined, showPrices: false }, isLoading: false },
+  publicStatusPageStatus: { data: { enabled: false, pageUrl: undefined as string | undefined, showPrices: false, hideExpired: false, hideLifetime: false }, isLoading: false },
   createPublicStatusPageMutateAsync: vi.fn(),
   updatePublicStatusPageMutateAsync: vi.fn(),
   deletePublicStatusPageMutateAsync: vi.fn(),
@@ -96,11 +100,11 @@ const mocks = vi.hoisted(() => ({
   openWindow: vi.fn(),
   isCloudflareRuntime: false,
   accountIdentity: { email: "alice@example.com" as string | null, role: "admin", banned: false },
-  appStatus: { setupRequired: false, setupEnabled: true, demoMode: false, turnstile: { enabled: false, siteKey: "" }, isLoading: false },
+  appStatus: { status: "ready", data: { setupRequired: false, setupEnabled: true, demoMode: false, passwordReset: false, oidc: false, turnstile: { enabled: false, siteKey: "" } }, error: null, isLoading: false, isRefreshing: false, isReady: true, retry: vi.fn() } as AppStatusState,
 }));
 
 function settingsMutationResult(command: SettingsMutationCommand) {
-  const persisted = applySettingsSecretUpdates(command.patch, command.secretUpdates);
+  const persisted = applySettingsSecretUpdates(appSettingsSchema.parse(command.patch), command.secretUpdates);
   const secretStatus = appSettingsSecretStatus(persisted);
   mocks.remoteSecretStatus = secretStatus;
   return { settings: command.patch, secretStatus };
@@ -122,8 +126,8 @@ vi.mock("@/hooks/use-settings", () => ({
   }),
 }));
 
-vi.mock("@/hooks/use-setup-status", () => ({
-  useSetupStatus: () => mocks.appStatus,
+vi.mock("@/hooks/use-app-status", () => ({
+  useAppStatus: () => mocks.appStatus,
 }));
 
 vi.mock("@/hooks/use-auth-security", () => ({
@@ -142,7 +146,8 @@ vi.mock("@/hooks/use-report-exchange-rates", () => ({
   useReportExchangeRates: () => ({
     rates: {},
     activeProvider: "frankfurter",
-    loading: false,
+    loading: mocks.ratesLoading,
+    isRefreshing: mocks.ratesRefreshing,
     lastUpdated: null,
     refresh: mocks.refreshRates,
     error: null,
@@ -155,7 +160,7 @@ vi.mock("@/hooks/use-report-exchange-rates", () => ({
 
 vi.mock("@/hooks/use-subscriptions", () => ({
   useSubscriptionFacets: () => ({
-    data: { total: 0, categoryCounts: {}, tags: [], visibleCount: 0, hiddenCount: 0 },
+    data: { total: 0, categoryCounts: {}, tags: [], visibleCount: 0, hiddenCount: 0, expiredCount: 0, lifetimeCount: 0 },
     isPending: false,
     status: "success",
   }),
@@ -271,6 +276,7 @@ vi.mock("@/i18n/I18nProvider", () => {
     "settings.builtInIconIndexUpdateQueued": ({ source }) => `${source} 会在后台更新；完成或失败后状态会自动停止轮询。`,
     "settings.builtInIconIndexRefreshFailed": "图标索引更新失败",
     "settings.builtInIconIndexRefreshFailedDescription": ({ source }) => `无法更新 ${source}，请稍后重试。`,
+    "exchangeRates.updated": "最新汇率数据已获取",
     "settings.builtInIconSourceShort.thesvg": "TheSVG",
     "settings.builtInIconSourceShort.selfhst": "selfh.st",
     "settings.builtInIconSourceShort.dashboardIcons": "Dashboard",
@@ -365,6 +371,8 @@ export function setupSettingsFormControllerTestEnvironment() {
     mocks.toast.error.mockReset();
     mocks.updateSettingsMutateAsync.mockReset();
     mocks.refreshRates.mockReset();
+    mocks.ratesLoading = false;
+    mocks.ratesRefreshing = false;
     mocks.saveConfig.mockReset();
     mocks.setTheme.mockReset();
     mocks.clearThemeModeOverride.mockReset();
@@ -394,7 +402,7 @@ export function setupSettingsFormControllerTestEnvironment() {
     localStorage.removeItem(APPEARANCE_PENDING_STORAGE_KEY);
     localStorage.removeItem(SETTINGS_APPEARANCE_PENDING_STORAGE_KEY);
     localStorage.removeItem(SETTINGS_THEME_MODE_STORAGE_KEY);
-    mocks.publicStatusPageStatus = { data: { enabled: false, pageUrl: undefined, showPrices: false }, isLoading: false };
+    mocks.publicStatusPageStatus = { data: { enabled: false, pageUrl: undefined, showPrices: false, hideExpired: false, hideLifetime: false }, isLoading: false };
     mocks.publicApiTokens = { data: [], isLoading: false };
     mocks.telegramBotCommands = { data: undefined, isLoading: false, refetch: vi.fn().mockResolvedValue(undefined) };
     mocks.builtInIconIndexStatus = {
@@ -416,7 +424,7 @@ export function setupSettingsFormControllerTestEnvironment() {
     mocks.customConfig = DEFAULT_CUSTOM_CONFIG;
     mocks.isCloudflareRuntime = false;
     mocks.accountIdentity = { email: "alice@example.com", role: "admin", banned: false };
-    mocks.appStatus = { setupRequired: false, setupEnabled: true, demoMode: false, turnstile: { enabled: false, siteKey: "" }, isLoading: false };
+    mocks.appStatus = { status: "ready", data: { setupRequired: false, setupEnabled: true, demoMode: false, passwordReset: false, oidc: false, turnstile: { enabled: false, siteKey: "" } }, error: null, isLoading: false, isRefreshing: false, isReady: true, retry: vi.fn() };
     mocks.authSecuritySettings = { data: { turnstile: { enabled: false, siteKey: "", secretConfigured: false } }, isLoading: false };
     mocks.updateSettingsMutateAsync.mockImplementation(async (command: SettingsMutationCommand) => settingsMutationResult(command));
     mocks.updateAuthSecurityMutateAsync.mockImplementation(async (body: { turnstile: { enabled: boolean; siteKey: string; secret?: string } }) => ({
@@ -429,20 +437,20 @@ export function setupSettingsFormControllerTestEnvironment() {
     mocks.testAuthSecurityTurnstileMutateAsync.mockResolvedValue({ verified: true });
     mocks.testAuthSecurityTurnstileIsPending = false;
     mocks.saveConfig.mockImplementation(async (config: CustomConfig) => config);
-    mocks.refreshRates.mockResolvedValue(undefined);
+    mocks.refreshRates.mockResolvedValue({ status: "succeeded", warning: null });
     mocks.createPublicStatusPageMutateAsync.mockResolvedValue({
       enabled: true,
       createdAt: "2026-06-07T00:00:00Z",
       updatedAt: "2026-06-07T00:00:00Z",
       pageUrl: "https://example.com/status/secret",
-      showPrices: false,
+      showPrices: false, hideExpired: false, hideLifetime: false,
     });
     mocks.updatePublicStatusPageMutateAsync.mockResolvedValue({
       enabled: true,
       createdAt: "2026-06-07T00:00:00Z",
       updatedAt: "2026-06-07T00:00:00Z",
       pageUrl: "https://example.com/status/secret",
-      showPrices: true,
+      showPrices: true, hideExpired: false, hideLifetime: false,
     });
     mocks.deletePublicStatusPageMutateAsync.mockResolvedValue({});
     mocks.createPublicApiTokenMutateAsync.mockResolvedValue({
@@ -514,3 +522,7 @@ export function setupSettingsFormControllerTestEnvironment() {
     vi.unstubAllGlobals();
   });
 }
+
+vi.mock("@/hooks/use-bulk-public-visibility", () => ({
+  useBulkPublicVisibility: () => ({ mutateAsync: vi.fn(), isPending: false }),
+}));

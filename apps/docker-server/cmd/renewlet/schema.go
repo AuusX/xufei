@@ -100,6 +100,9 @@ func ensureCollectionsSchema(app core.App) error {
 	if err := ensureNotificationJobsCollection(app, users); err != nil {
 		return err
 	}
+	if err := ensureNotificationMessageTable(app); err != nil {
+		return err
+	}
 	if err := ensureCalendarFeedsCollection(app, users); err != nil {
 		return err
 	}
@@ -119,6 +122,9 @@ func ensureCollectionsSchema(app core.App) error {
 		return err
 	}
 	if err := ensureAuthSecuritySettingsCollection(app); err != nil {
+		return err
+	}
+	if err := ensureOIDCCollections(app, users); err != nil {
 		return err
 	}
 	return ensureMediaIconIndexesCollection(app)
@@ -268,6 +274,8 @@ func ensureSubscriptionsCollection(app core.App, users *core.Collection) error {
 			&core.TextField{Name: "name", Required: true, Max: 120},
 			&core.TextField{Name: "logo", Max: maxLogoReferenceLength},
 			subscriptionPriceTextField(),
+			&core.TextField{Name: "balance", Max: 17},
+			&core.TextField{Name: "balanceCurrency", Max: 3, Pattern: `^$|^[A-Z]{3}$`},
 			&core.TextField{Name: "currency", Required: true, Max: 8, Pattern: `^[A-Z]{3}$`},
 			&core.SelectField{Name: "billingCycle", Required: true, Values: []string{"weekly", "monthly", "quarterly", "semi-annual", "annual", "custom", "one-time"}},
 			&core.NumberField{Name: "customDays", OnlyInt: true, Min: &minZero},
@@ -483,6 +491,7 @@ func ensureAuthSecuritySettingsCollection(app core.App) error {
 		fields := []core.Field{
 			&core.TextField{Name: "key", Required: true, Max: 32, Pattern: `^global$`},
 			&core.BoolField{Name: "turnstileEnabled"},
+			&core.BoolField{Name: "oidcEnabled"}, &core.TextField{Name: "oidcConfig", Max: 32768}, &core.TextField{Name: "oidcRevision", Max: 128},
 			&core.TextField{Name: "turnstileSiteKey", Max: 256},
 			&core.TextField{Name: "turnstileSecret", Max: 4096},
 		}
@@ -597,6 +606,12 @@ func ensurePublicStatusPagesCollection(app core.App, users *core.Collection) err
 			return err
 		}
 		if err := upsertField(c, &core.BoolField{Name: "showPrices"}); err != nil {
+			return err
+		}
+		if err := upsertField(c, &core.BoolField{Name: "hideExpired"}); err != nil {
+			return err
+		}
+		if err := upsertField(c, &core.BoolField{Name: "hideLifetime"}); err != nil {
 			return err
 		}
 		if err := ensureAutodates(c); err != nil {

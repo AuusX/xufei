@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -37,6 +38,8 @@ type subscriptionCollectionItemResponse struct {
 	ID                           string                 `json:"id"`
 	Name                         string                 `json:"name"`
 	Logo                         *string                `json:"logo,omitempty"`
+	Balance                      *string                `json:"balance,omitempty"`
+	BalanceCurrency              *string                `json:"balanceCurrency,omitempty"`
 	Price                        string                 `json:"price"`
 	Currency                     string                 `json:"currency"`
 	BillingCycle                 string                 `json:"billingCycle"`
@@ -64,12 +67,17 @@ type subscriptionFacetsResponse struct {
 	Tags           []string         `json:"tags"`
 	VisibleCount   int64            `json:"visibleCount"`
 	HiddenCount    int64            `json:"hiddenCount"`
+	ExpiredCount   int64            `json:"expiredCount"`
+	LifetimeCount  int64            `json:"lifetimeCount"`
 }
 
 func handleSubscriptionsList(app core.App, e *core.RequestEvent) error {
 	locale := requestLocale(e.Request)
 	query, err := parseSubscriptionListQuery(e.Request.URL.Query())
 	if err != nil {
+		if errors.Is(err, errInvalidPrivateSubscriptionCursor) {
+			return apiErrorJSON(e, http.StatusBadRequest, "INVALID_CURSOR", serverText(locale, "common.invalidRequestParameters"), nil)
+		}
 		return e.BadRequestError(serverText(locale, "common.invalidRequestParameters"), err)
 	}
 	page, err := listSubscriptionRecordsForQuery(app, e.Auth.Id, query, subscriptionQueryToday(app, e.Auth, query))
@@ -115,8 +123,8 @@ func handleSubscriptionsCalendar(app core.App, e *core.RequestEvent) error {
 		return e.BadRequestError(serverText(requestLocale(e.Request), "common.invalidRequestParameters"), nil)
 	}
 	return writeSubscriptionCollection(app, e, subscriptionListQuery{
-		NextBillingFrom: from,
-		NextBillingTo:   to,
+		CalendarFrom: from,
+		CalendarTo:   to,
 	})
 }
 
@@ -177,14 +185,19 @@ func handleSubscriptionsExport(app core.App, e *core.RequestEvent) error {
 
 func handleSubscriptionsFacets(app core.App, e *core.RequestEvent) error {
 	var counts struct {
-		Total        int64 `db:"total"`
-		VisibleCount int64 `db:"visible_count"`
-		HiddenCount  int64 `db:"hidden_count"`
+		Total         int64 `db:"total"`
+		VisibleCount  int64 `db:"visible_count"`
+		HiddenCount   int64 `db:"hidden_count"`
+		ExpiredCount  int64 `db:"expired_count"`
+		LifetimeCount int64 `db:"lifetime_count"`
 	}
+	today := subscriptionQueryToday(app, e.Auth, subscriptionListQuery{})
 	err := app.DB().NewQuery(`SELECT COUNT(*) AS total,
 		COALESCE(SUM(CASE WHEN public_hidden = 0 THEN 1 ELSE 0 END), 0) AS visible_count,
-		COALESCE(SUM(CASE WHEN public_hidden = 1 THEN 1 ELSE 0 END), 0) AS hidden_count
-		FROM subscription_list_index WHERE user_id = {:user}`).Bind(dbx.Params{"user": e.Auth.Id}).One(&counts)
+		COALESCE(SUM(CASE WHEN public_hidden = 1 THEN 1 ELSE 0 END), 0) AS hidden_count,
+		COALESCE(SUM(CASE WHEN status = 'expired' OR (status IN ('active', 'trial') AND next_billing_date < {:today}) THEN 1 ELSE 0 END), 0) AS expired_count,
+		COALESCE(SUM(CASE WHEN billing_cycle = 'one-time' AND COALESCE(one_time_term_count, 0) <= 0 THEN 1 ELSE 0 END), 0) AS lifetime_count
+		FROM subscription_list_index WHERE user_id = {:user}`).Bind(dbx.Params{"user": e.Auth.Id, "today": today}).One(&counts)
 	if err != nil {
 		return e.InternalServerError(serverText(requestLocale(e.Request), "common.internalError"), err)
 	}
@@ -219,12 +232,15 @@ func handleSubscriptionsFacets(app core.App, e *core.RequestEvent) error {
 		Tags:           tags,
 		VisibleCount:   counts.VisibleCount,
 		HiddenCount:    counts.HiddenCount,
+		ExpiredCount:   counts.ExpiredCount,
+		LifetimeCount:  counts.LifetimeCount,
 	})
 }
 
 func subscriptionQueryToday(app core.App, user *core.Record, query subscriptionListQuery) string {
-	if query.Status == "" {
-		return ""
+	if query.Cursor != nil {
+		// 后续页必须沿用首屏的日界线；跨午夜重新判定会让同一记录换组，导致 cursor 链漏项或重复。
+		return query.Cursor.AsOf
 	}
 	return todayDateOnly(time.Now(), currentUserSettingsTimezone(app, user))
 }
@@ -243,6 +259,8 @@ func subscriptionCollectionAPIFromRecord(record *core.Record) subscriptionCollec
 		ID:                           record.Id,
 		Name:                         record.GetString("name"),
 		Logo:                         trimmedSubscriptionString(record.GetString("logo")),
+		Balance:                      trimmedSubscriptionString(record.GetString("balance")),
+		BalanceCurrency:              trimmedSubscriptionString(record.GetString("balanceCurrency")),
 		Price:                        moneyForRecord(record.Get("price")),
 		Currency:                     record.GetString("currency"),
 		BillingCycle:                 billingCycle,

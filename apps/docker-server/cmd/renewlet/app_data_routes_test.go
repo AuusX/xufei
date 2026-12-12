@@ -35,6 +35,48 @@ func TestSettingsReadCreatesAutoDefaultsWithoutHeader(t *testing.T) {
 	}
 }
 
+func TestSettingsEmailCopyAcrossClientVersions(t *testing.T) {
+	app := newSchemaTestApp(t)
+	if err := ensureSchema(app); err != nil {
+		t.Fatal(err)
+	}
+	registerRecordHooks(app)
+	_, token := createRouteTestUser(t, app, "email-copy-upgrade")
+	const settingsPath = "/api/app/settings"
+	const withEmailCopy = settingsPath + "?include=emailCopy"
+	request := func(method, path, payload string) string {
+		t.Helper()
+		result := serveTestRequest(t, app, method, path, payload, token)
+		if result.Code != http.StatusOK {
+			t.Fatalf("%s %s: %d %s", method, path, result.Code, result.Body.String())
+		}
+		return result.Body.String()
+	}
+
+	assertContainsAll(t, request(http.MethodGet, withEmailCopy, ""), `"emailSubject":""`, `"emailIntro":""`)
+	assertContainsAll(t, request(http.MethodPut, withEmailCopy, `{"emailSubject":"Team","emailIntro":"Billing"}`), `"emailSubject":"Team"`, `"emailIntro":"Billing"`)
+	assertNotContainsAny(t, request(http.MethodGet, settingsPath, ""), `"emailSubject"`, `"emailIntro"`)
+	assertNotContainsAny(t, request(http.MethodPut, settingsPath, `{"monthlyBudget":"75"}`), `"emailSubject"`, `"emailIntro"`)
+	assertContainsAll(t, request(http.MethodGet, withEmailCopy, ""), `"emailSubject":"Team"`, `"emailIntro":"Billing"`, `"monthlyBudget":"75"`)
+	assertContainsAll(t, request(http.MethodPut, withEmailCopy, `{"emailIntro":""}`), `"emailSubject":"Team"`, `"emailIntro":""`)
+
+	start := make(chan struct{})
+	statuses := make(chan int, 2)
+	for _, patch := range []string{`{"emailSubject":"New subject"}`, `{"monthlyBudget":"85"}`} {
+		go func() {
+			<-start
+			statuses <- serveTestRequest(t, app, http.MethodPut, settingsPath, patch, token).Code
+		}()
+	}
+	close(start)
+	for range 2 {
+		if status := <-statuses; status != http.StatusOK {
+			t.Errorf("concurrent settings write returned %d", status)
+		}
+	}
+	assertContainsAll(t, request(http.MethodGet, withEmailCopy, ""), `"emailSubject":"New subject"`, `"monthlyBudget":"85"`)
+}
+
 func TestSettingsReadDoesNotPersistRequestLocale(t *testing.T) {
 	app := newSchemaTestApp(t)
 	if err := ensureSchema(app); err != nil {
@@ -343,83 +385,6 @@ func TestSubscriptionsProductAPICursorAdvancesWithoutRepeatingRows(t *testing.T)
 		} else if body.NextCursor != nil {
 			t.Fatalf("expected final page to end cursor, got %q", *body.NextCursor)
 		}
-	}
-}
-
-func TestSubscriptionsProductAPIFiltersAcrossOwnerScopedDataset(t *testing.T) {
-	app := newSchemaTestApp(t)
-	if err := ensureSchema(app); err != nil {
-		t.Fatal(err)
-	}
-	registerRecordHooks(app)
-	user, token := createRouteTestUser(t, app, "subscriptions-filter-api")
-	foreignUser, _ := createRouteTestUser(t, app, "subscriptions-filter-foreign")
-
-	target := createRouteTestSubscription(t, app, user.Id, map[string]interface{}{
-		"name":                  "Cursor Team Plan",
-		"category":              "developer_tools",
-		"tags":                  []string{"AI", "Team"},
-		"billingCycle":          "monthly",
-		"currency":              "USD",
-		"paymentMethod":         "paypal",
-		"autoRenew":             true,
-		"nextBillingDate":       "2999-08-15",
-		"pinned":                true,
-		"publicHidden":          false,
-		"reminderDays":          5,
-		"repeatReminderEnabled": true,
-		"website":               "https://cursor.example.com",
-		"notes":                 "engineering seats",
-	})
-	createRouteTestSubscription(t, app, user.Id, map[string]interface{}{
-		"name":            "Cursor Personal",
-		"category":        "developer_tools",
-		"tags":            []string{"Personal"},
-		"paymentMethod":   "card",
-		"nextBillingDate": "2999-08-15",
-	})
-	createRouteTestSubscription(t, app, foreignUser.Id, map[string]interface{}{
-		"name":                  "Cursor Team Plan",
-		"category":              "developer_tools",
-		"tags":                  []string{"AI", "Team"},
-		"billingCycle":          "monthly",
-		"currency":              "USD",
-		"paymentMethod":         "paypal",
-		"autoRenew":             true,
-		"nextBillingDate":       "2999-08-15",
-		"pinned":                true,
-		"publicHidden":          false,
-		"reminderDays":          5,
-		"repeatReminderEnabled": true,
-	})
-
-	values := url.Values{}
-	values.Set("limit", "10")
-	values.Set("q", "cursor")
-	values.Add("category", "developer_tools")
-	values.Add("tag", "AI")
-	values.Add("billingCycle", "monthly")
-	values.Add("paymentMethod", "paypal")
-	values.Add("currency", "USD")
-	values.Set("status", "active")
-	values.Set("renewal", "auto")
-	values.Set("nextBillingFrom", "2999-08-01")
-	values.Set("nextBillingTo", "2999-08-31")
-	values.Set("pinned", "true")
-	values.Set("publicHidden", "false")
-	values.Set("reminderMode", "custom")
-	values.Set("repeatReminder", "true")
-
-	res := serveTestRequest(t, app, http.MethodGet, "/api/app/subscriptions?"+values.Encode(), "", token)
-	if res.Code != http.StatusOK {
-		t.Fatalf("expected filtered subscription list 200, got %d: %s", res.Code, res.Body.String())
-	}
-	body := decodeAPISuccessDataForTest[subscriptionCollectionListResponse](t, res.Body.Bytes())
-	if body.Total != 1 || len(body.Subscriptions) != 1 {
-		t.Fatalf("expected exactly one filtered subscription, got %#v", body)
-	}
-	if got := body.Subscriptions[0].ID; got != target.Id {
-		t.Fatalf("expected owner target subscription %q, got %#v", target.Id, body.Subscriptions[0])
 	}
 }
 

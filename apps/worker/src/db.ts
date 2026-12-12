@@ -76,6 +76,8 @@ export const SUBSCRIPTION_COLUMN_NAMES = [
   "extra_json",
   "created_at",
   "updated_at",
+  "balance",
+  "balance_currency",
 ] as const;
 
 export const SUBSCRIPTION_COLLECTION_COLUMN_NAMES = [
@@ -102,6 +104,8 @@ export const SUBSCRIPTION_COLLECTION_COLUMN_NAMES = [
   "reminder_days",
   "cost_sharing_json",
   "created_at",
+  "balance",
+  "balance_currency",
 ] as const satisfies readonly (keyof SubscriptionCollectionRow)[];
 
 const assetColumnNames = [
@@ -159,7 +163,6 @@ const telegramBotBindingColumnNames = [
 export const USER_COLUMNS = userColumnNames.join(", ");
 export const USER_COLUMNS_FROM_USERS = userColumnNames.map((column) => `users.${column} AS ${column}`).join(", ");
 export const SUBSCRIPTION_COLUMNS = SUBSCRIPTION_COLUMN_NAMES.join(", ");
-export const SUBSCRIPTION_COLLECTION_COLUMNS = SUBSCRIPTION_COLLECTION_COLUMN_NAMES.join(", ");
 
 export function subscriptionRowValues(row: SubscriptionRow): unknown[] {
   return SUBSCRIPTION_COLUMN_NAMES.map((column) => row[column]);
@@ -256,14 +259,33 @@ export async function enabledAdminCount(env: Env): Promise<number> {
 
 /** 后台读取没有设备语言；缺行只返回 auto 默认值，不替账号持久化任何请求语言。 */
 export async function getSettings(env: Env, userId: string): Promise<ApiAppSettings> {
+  return settingsFromRowJson(await getStoredSettingsJson(env, userId));
+}
+
+export async function getStoredSettingsJson(env: Env, userId: string): Promise<string | null> {
   const row = await env.DB.prepare("SELECT settings_json FROM settings WHERE user_id = ? LIMIT 1").bind(userId).first<{ settings_json: string }>();
-  return settingsFromRowJson(row?.settings_json);
+  return row?.settings_json ?? null;
+}
+
+/** 集合只消费时区投影，不加载通知/备份凭据；每次按 owner 读取，设置修改会在下一请求生效。 */
+export async function getSettingsTimezone(env: Env, userId: string): Promise<string> {
+  const row = await env.DB.prepare(`
+    SELECT json_type(settings_json) AS settings_type,
+      json_type(settings_json, '$.timezone') AS timezone_type,
+      json_extract(settings_json, '$.timezone') AS timezone
+    FROM settings WHERE user_id = ? LIMIT 1
+  `).bind(userId).first<{ settings_type: string; timezone_type: string | null; timezone: unknown }>();
+  if (row && row.settings_type !== "object") throw new Error("Invalid stored settings object");
+  // 缺行/缺字段沿用 shared 默认值；显式 null、非法时区与损坏 JSON 仍报错，不能悄悄改变业务日界线。
+  return appSettingsSchema.shape.timezone.parse(
+    !row || row.timezone_type === null ? createDefaultAppSettings().timezone : row.timezone,
+  );
 }
 
 /** 首次补建 settings 固定写 auto；ON CONFLICT 后回读可承接并发登录已经创建的账号设置。 */
 export async function ensureSettings(env: Env, userId: string): Promise<ApiAppSettings> {
-  const existing = await env.DB.prepare("SELECT settings_json FROM settings WHERE user_id = ? LIMIT 1").bind(userId).first<{ settings_json: string }>();
-  if (existing) return normalizeSettingsJson(existing.settings_json);
+  const existing = await getStoredSettingsJson(env, userId);
+  if (existing !== null) return normalizeSettingsJson(existing);
 
   const defaults = createDefaultAppSettings();
   const timestamp = nowIso();
@@ -273,25 +295,27 @@ export async function ensureSettings(env: Env, userId: string): Promise<ApiAppSe
     ON CONFLICT(user_id) DO NOTHING
   `).bind(userId, JSON.stringify(defaults), timestamp, timestamp).run();
 
-  const stored = await env.DB.prepare("SELECT settings_json FROM settings WHERE user_id = ? LIMIT 1").bind(userId).first<{ settings_json: string }>();
-  return stored ? normalizeSettingsJson(stored.settings_json) : defaults;
+  return getSettings(env, userId);
 }
 
-/** 保存设置前重跑完整 shared schema，确保 D1 写入后的数据仍可被 Go/前端同一契约消费。 */
-export async function putSettings(env: Env, userId: string, settings: ApiAppSettings): Promise<ApiAppSettings> {
-  const parsed = appSettingsSchema.parse(settings);
-  await settingsUpsertStatement(env, userId, parsed).run();
-  return parsed;
-}
-
-export function settingsUpsertStatement(env: Env, userId: string, settings: ApiAppSettings): D1PreparedStatement {
-  const parsed = appSettingsSchema.parse(settings);
+export async function writeSettingsBatch(
+  env: Env, userId: string, originalJson: string | null, settings: ApiAppSettings, related: D1PreparedStatement[],
+): Promise<boolean> {
   const timestamp = nowIso();
-  return env.DB.prepare(`
+  // 比较原始 JSON 可覆盖同毫秒并发和缺字段的旧记录。抢占失败须在 SQL 内中断整个 batch，避免调度镜像或导入数据单独提交。
+  const write = env.DB.prepare(`
     INSERT INTO settings (user_id, settings_json, created_at, updated_at)
-    VALUES (?, ?, ?, ?)
+    VALUES (?1, CASE WHEN (SELECT settings_json FROM settings WHERE user_id = ?1) IS ?4
+      THEN ?2 ELSE json('SETTINGS_WRITE_CONFLICT') END, ?3, ?3)
     ON CONFLICT(user_id) DO UPDATE SET settings_json = excluded.settings_json, updated_at = excluded.updated_at
-  `).bind(userId, JSON.stringify(parsed), timestamp, timestamp);
+  `).bind(userId, JSON.stringify(appSettingsSchema.parse(settings)), timestamp, originalJson);
+  try {
+    await env.DB.batch([write, ...related]);
+    return true;
+  } catch (error) {
+    if (await getStoredSettingsJson(env, userId) !== originalJson) return false;
+    throw error;
+  }
 }
 
 export function normalizeSettingsJson(value: string): ApiAppSettings {
@@ -327,7 +351,17 @@ export async function putCustomConfig(env: Env, userId: string, config: unknown)
   return config;
 }
 
-export function toApiSubscriptionCollectionItem(row: SubscriptionCollectionRow): ApiSubscriptionCollectionItem {
+function apiOneTimeTermFields(row: Pick<SubscriptionRow, "one_time_term_count" | "one_time_term_unit">) {
+  // D1 历史 NULL/非正服务期都表示买断；必须在 DTO 总入口收敛，避免非法数量穿过 shared 正整数契约。
+  if (row.one_time_term_count === null || row.one_time_term_count <= 0 || !row.one_time_term_unit) return {};
+  return {
+    oneTimeTermCount: row.one_time_term_count,
+    oneTimeTermUnit: row.one_time_term_unit,
+  };
+}
+
+/** 集合路由只规范化行，由外层 payload schema 完整校验一次；其它调用者继续使用已校验的转换入口。 */
+export function subscriptionCollectionItemInput(row: SubscriptionCollectionRow) {
   // cost_sharing_json 是 D1 唯一持久化形态，出站必须重新过 shared schema，防止 Worker 与 Docker costSharing 漂移。
   const costSharing = parseJsonObject(row.cost_sharing_json ?? "{}");
   const normalized = {
@@ -335,11 +369,13 @@ export function toApiSubscriptionCollectionItem(row: SubscriptionCollectionRow):
     name: row.name,
     ...(row.logo ? { logo: row.logo } : {}),
     price: moneyFromUnknown(row.price) ?? "0",
+    ...(row.balance == null ? {} : { balance: row.balance }),
+    ...(row.balance_currency == null ? {} : { balanceCurrency: row.balance_currency }),
     currency: row.currency,
     billingCycle: row.billing_cycle,
     ...(row.custom_days === null ? {} : { customDays: row.custom_days }),
     ...(row.custom_cycle_unit === null ? {} : { customCycleUnit: row.custom_cycle_unit }),
-    ...(row.one_time_term_count && row.one_time_term_unit ? { oneTimeTermCount: row.one_time_term_count, oneTimeTermUnit: row.one_time_term_unit } : {}),
+    ...apiOneTimeTermFields(row),
     category: row.category,
     status: row.status,
     pinned: intToBool(row.pinned),
@@ -355,7 +391,11 @@ export function toApiSubscriptionCollectionItem(row: SubscriptionCollectionRow):
     reminderDays: row.reminder_days,
     ...(Object.keys(costSharing).length > 0 ? { costSharing } : {}),
   };
-  return apiSubscriptionCollectionItemSchema.parse(normalized);
+  return normalized;
+}
+
+export function toApiSubscriptionCollectionItem(row: SubscriptionCollectionRow): ApiSubscriptionCollectionItem {
+  return apiSubscriptionCollectionItemSchema.parse(subscriptionCollectionItemInput(row));
 }
 
 export function toApiSubscription(row: SubscriptionRow): ApiSubscription {
@@ -383,13 +423,13 @@ export function toPublicApiSubscription(row: SubscriptionRow) {
     name: row.name,
     ...(row.logo ? { logo: row.logo } : {}),
     price: moneyFromUnknown(row.price) ?? "0",
+    ...(row.balance == null ? {} : { balance: row.balance }),
+    ...(row.balance_currency == null ? {} : { balanceCurrency: row.balance_currency }),
     currency: row.currency,
     billingCycle: row.billing_cycle,
     ...(row.custom_days === null ? {} : { customDays: row.custom_days }),
     ...(row.custom_cycle_unit === null ? {} : { customCycleUnit: row.custom_cycle_unit }),
-    ...(row.one_time_term_count && row.one_time_term_unit
-      ? { oneTimeTermCount: row.one_time_term_count, oneTimeTermUnit: row.one_time_term_unit }
-      : {}),
+    ...apiOneTimeTermFields(row),
     category: row.category,
     status: row.status,
     pinned: intToBool(row.pinned),
@@ -434,7 +474,7 @@ export async function listSubscriptions(env: Env, userId: string): Promise<Subsc
     if (page.length < 100) return rows;
     const last = page.at(-1);
     if (!last) return rows;
-    cursor = subscriptionCursor(last);
+    cursor = publicSubscriptionCursor(last);
   }
 }
 
@@ -447,9 +487,9 @@ export async function listNotificationScheduleCandidateSubscriptions(
   // 三类日常候选分支各自走日期索引；UNION 后再由 collector 做 date-only 精确判断。
   const selects = [
     `SELECT ${SUBSCRIPTION_COLUMNS} FROM subscriptions
-      WHERE user_id = ? AND reminder_days != ? AND next_billing_date >= ? AND next_billing_date <= ?`,
+      WHERE user_id = ? AND status NOT IN ('paused', 'cancelled') AND reminder_days != ? AND next_billing_date >= ? AND next_billing_date <= ?`,
     `SELECT ${SUBSCRIPTION_COLUMNS} FROM subscriptions
-      WHERE user_id = ? AND reminder_days != ? AND trial_end_date >= ? AND trial_end_date <= ?`,
+      WHERE user_id = ? AND status NOT IN ('paused', 'cancelled') AND reminder_days != ? AND trial_end_date >= ? AND trial_end_date <= ?`,
   ];
   const params: unknown[] = [
     userId, DISABLED_REMINDER_DAYS, options.scheduledLocalDate, maxDate,
@@ -457,7 +497,7 @@ export async function listNotificationScheduleCandidateSubscriptions(
   ];
   if (options.includeExpired && options.showExpired) {
     selects.push(`SELECT ${SUBSCRIPTION_COLUMNS} FROM subscriptions
-      WHERE user_id = ? AND reminder_days != ? AND next_billing_date < ?`);
+      WHERE user_id = ? AND status NOT IN ('paused', 'cancelled') AND reminder_days != ? AND next_billing_date < ?`);
     params.push(userId, DISABLED_REMINDER_DAYS, options.scheduledLocalDate);
   }
   selects.push(`SELECT ${SUBSCRIPTION_COLUMNS} FROM subscriptions
@@ -476,11 +516,11 @@ export async function listRepeatReminderCandidateSubscriptions(env: Env, userId:
   const maxDate = addDateOnlyDays(localDate, MAX_REMINDER_DAYS);
   const result = await env.DB.prepare(`
     SELECT ${SUBSCRIPTION_COLUMNS} FROM subscriptions
-      WHERE user_id = ? AND repeat_reminder_enabled = 1 AND reminder_days != ?
+      WHERE user_id = ? AND status NOT IN ('paused', 'cancelled') AND repeat_reminder_enabled = 1 AND reminder_days != ?
         AND next_billing_date >= ? AND next_billing_date <= ?
     UNION
     SELECT ${SUBSCRIPTION_COLUMNS} FROM subscriptions
-      WHERE user_id = ? AND repeat_reminder_enabled = 1 AND reminder_days != ?
+      WHERE user_id = ? AND status NOT IN ('paused', 'cancelled') AND repeat_reminder_enabled = 1 AND reminder_days != ?
         AND status = 'trial' AND trial_end_date >= ? AND trial_end_date <= ?
     ORDER BY created_at DESC, id DESC
   `).bind(
@@ -496,7 +536,7 @@ export async function listSubscriptionsPage(
   userId: string,
   options: { limit: number; cursor?: string | undefined },
 ): Promise<SubscriptionRow[]> {
-  const cursor = parseSubscriptionCursor(options.cursor);
+  const cursor = parsePublicSubscriptionCursor(options.cursor);
   const limit = Math.max(1, Math.min(options.limit, 101));
   if (!cursor) {
     const result = await env.DB.prepare(`SELECT ${SUBSCRIPTION_COLUMNS} FROM subscriptions WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`)
@@ -514,34 +554,12 @@ export async function listSubscriptionsPage(
   return result.results;
 }
 
-export async function listSubscriptionCollectionPage(
-  env: Env,
-  userId: string,
-  options: { limit: number; cursor?: string | undefined },
-): Promise<SubscriptionCollectionRow[]> {
-  const cursor = parseSubscriptionCursor(options.cursor);
-  const limit = Math.max(1, Math.min(options.limit, 101));
-  if (!cursor) {
-    const result = await env.DB.prepare(`SELECT ${SUBSCRIPTION_COLLECTION_COLUMNS} FROM subscriptions WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?`)
-      .bind(userId, limit)
-      .all<SubscriptionCollectionRow>();
-    return result.results;
-  }
-  const result = await env.DB.prepare(`
-    SELECT ${SUBSCRIPTION_COLLECTION_COLUMNS} FROM subscriptions
-    WHERE user_id = ? AND (created_at < ? OR (created_at = ? AND id < ?))
-    ORDER BY created_at DESC, id DESC
-    LIMIT ?
-  `).bind(userId, cursor.createdAt, cursor.createdAt, cursor.id, limit).all<SubscriptionCollectionRow>();
-  return result.results;
-}
-
-export function subscriptionCursor(row: Pick<SubscriptionRow, "created_at" | "id">): string {
+export function publicSubscriptionCursor(row: Pick<SubscriptionRow, "created_at" | "id">): string {
   return btoa(JSON.stringify({ createdAt: row.created_at, id: row.id }));
 }
 
 /** 游标只是分页位置，不是权限凭据；解析失败时调用方按 bad request 处理。 */
-export function parseSubscriptionCursor(value?: string): { createdAt: string; id: string } | null {
+export function parsePublicSubscriptionCursor(value?: string): { createdAt: string; id: string } | null {
   if (!value) return null;
   try {
     const parsed = JSON.parse(atob(value)) as unknown;
@@ -557,6 +575,18 @@ export function parseSubscriptionCursor(value?: string): { createdAt: string; id
 export async function getAsset(env: Env, userId: string, id: string): Promise<AssetRow | null> {
   // D1 metadata 是 R2 私有资产的权限索引；所有读取都必须带 userId 过滤。
   return await env.DB.prepare(`SELECT ${ASSET_COLUMNS} FROM assets WHERE user_id = ? AND id = ? LIMIT 1`).bind(userId, id).first<AssetRow>();
+}
+
+export type OwnedAssetMetadata = Pick<AssetRow, "id" | "r2_key" | "original_name" | "mime_type" | "size_bytes">;
+
+/** JSON1 集合参数避免资产数量突破 D1 绑定上限；owner 条件必须先于任何 R2 读取。 */
+export async function getOwnedAssetsByIds(env: Env, userId: string, ids: readonly string[]): Promise<OwnedAssetMetadata[]> {
+  const uniqueIds = [...new Set(ids)];
+  if (uniqueIds.length === 0) return [];
+  const result = await env.DB.prepare(`SELECT id, r2_key, original_name, mime_type, size_bytes FROM assets
+    WHERE user_id = ? AND id IN (SELECT value FROM json_each(?)) LIMIT ?`)
+    .bind(userId, JSON.stringify(uniqueIds), uniqueIds.length).all<OwnedAssetMetadata>();
+  return result.results;
 }
 
 /** listAssets 是 Logo/Icon 选择器的数据源；kind 和 userId 共同限制可见资产集合。 */
@@ -598,14 +628,28 @@ export async function deleteAssetMetadata(env: Env, userId: string, id: string):
   await env.DB.prepare("DELETE FROM assets WHERE user_id = ? AND id = ?").bind(userId, id).run();
 }
 
-export async function listSubscriptionTags(env: Env, userId: string, limit = 200): Promise<string[]> {
+export async function listSubscriptionTags(env: Env, userId: string, limit = 50): Promise<string[]> {
   // 这些标签名会进入第三方 AI prompt；只传用户已经持久化的标签文本，不带历史订阅名称、金额或备注。
   const rows = await env.DB.prepare(`
-    SELECT tag
-    FROM subscription_tags
-    WHERE user_id = ?
-    GROUP BY tag_norm
-    ORDER BY MAX(updated_at) DESC, tag_norm ASC
+    SELECT tag_row.tag
+    FROM subscription_tags AS tag_row
+    WHERE tag_row.user_id = ?
+      AND NOT EXISTS (
+        SELECT 1
+        FROM subscription_tags AS candidate
+        WHERE candidate.user_id = tag_row.user_id
+          AND candidate.tag_norm = tag_row.tag_norm
+          AND (
+            candidate.updated_at > tag_row.updated_at
+            OR (candidate.updated_at = tag_row.updated_at AND candidate.subscription_id > tag_row.subscription_id)
+            OR (
+              candidate.updated_at = tag_row.updated_at
+              AND candidate.subscription_id = tag_row.subscription_id
+              AND candidate.tag > tag_row.tag
+            )
+          )
+      )
+    ORDER BY tag_row.updated_at DESC, tag_row.subscription_id DESC, tag_row.tag_norm ASC
     LIMIT ?
   `)
     .bind(userId, limit)

@@ -112,9 +112,13 @@ describe("SubscriptionCard", () => {
     expect(card.getAttribute("class")).not.toContain("@container/subscription-card");
     expect(metaFlow).toHaveClass("flex", "flex-wrap");
     expect(metaFlow.getAttribute("class")).not.toContain("@max-xs/subscription-card");
-    expect(dateGroup).toHaveClass("inline-flex", "min-w-0", "max-w-full", "flex-[0_1_auto]", "flex-wrap");
+    expect(dateGroup).toHaveClass("inline-flex", "min-w-0", "max-w-full", "shrink-0", "flex-wrap", "gap-x-1");
     expect(dateGroup).toContainElement(startDateMeta);
     expect(dateGroup).toContainElement(billingDateMeta);
+    expect(startDateMeta).toHaveClass("gap-1");
+    expect(billingDateMeta).toHaveClass("gap-1");
+    expect(startDateMeta.querySelector("svg")).toHaveClass("h-3", "w-3");
+    expect(billingDateMeta.querySelector("svg")).toHaveClass("h-3", "w-3");
     expect(metaFlow).toContainElement(paymentMethodMeta);
     expect(metaFlow).toContainElement(dailyAverageMeta);
     expect(dateGroup).not.toContainElement(paymentMethodMeta);
@@ -263,6 +267,16 @@ describe("SubscriptionCard", () => {
     expect(screen.queryByRole("menuitem", { name: "置顶" })).not.toBeInTheDocument();
   });
 
+  it("shows initials until a real logo finishes loading", () => {
+    renderSubscriptionCard({ logo: "https://example.com/logo.svg", name: "优酷" });
+    const tile = screen.getByAltText("优酷").parentElement;
+    if (!tile) throw new Error("Missing subscription logo tile");
+    expect(within(tile).getByText("优酷")).toBeVisible();
+    fireEvent.load(within(tile).getByAltText("优酷"));
+    expect(within(tile).queryByText("优酷")).not.toBeInTheDocument();
+    expect(within(tile).getByAltText("优酷")).not.toHaveClass("opacity-0");
+  });
+
   it("falls back to initials when the subscription logo fails to load", () => {
     renderSubscriptionCard({ logo: "https://example.com/broken.svg", name: "OpenAI" });
 
@@ -333,7 +347,7 @@ describe("SubscriptionCard", () => {
     expect(within(priceBlock).getByText("≈ ¥70 CNY")).toHaveClass(
       "text-xs",
       "tabular-nums",
-      "text-muted-foreground",
+      "text-card-caption",
     );
   });
 
@@ -367,6 +381,63 @@ describe("SubscriptionCard", () => {
     await user.keyboard("{Enter}");
 
     expect(onViewDetails).toHaveBeenCalledWith("sub-1");
+  });
+
+  it("selects from the whole card in public visibility management mode", async () => {
+    vi.useRealTimers();
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    renderSubscriptionCard({ name: "Fastmail" }, { onSelect }, { selectionMode: true });
+
+    const card = screen.getByTestId("subscription-card");
+    await user.click(card);
+    expect(onSelect).toHaveBeenCalledWith("sub-1", true);
+    expect(card).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("supports keyboard selection without turning the card into a nested button", async () => {
+    vi.useRealTimers();
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    renderSubscriptionCard({}, { onSelect, onTogglePinned: vi.fn() }, { selectionMode: true });
+
+    const card = screen.getByTestId("subscription-card");
+    card.focus();
+    await user.keyboard(" ");
+
+    expect(onSelect).toHaveBeenCalledWith("sub-1", true);
+    expect(card.querySelector("button")).toBeInTheDocument();
+  });
+
+  it("keeps card menu actions separate from selection", async () => {
+    vi.useRealTimers();
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    const onEdit = vi.fn();
+    renderSubscriptionCard({}, { onSelect, onEdit }, { selectionMode: true });
+
+    await user.click(screen.getByRole("button", { name: "更多操作" }));
+    await user.click(screen.getByRole("menuitem", { name: "编辑" }));
+
+    expect(onEdit).toHaveBeenCalledWith("sub-1");
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("opens details from the menu while management mode reserves the card body for selection", async () => {
+    vi.useRealTimers();
+    const user = userEvent.setup();
+    const onSelect = vi.fn();
+    const onViewDetails = vi.fn();
+    renderSubscriptionCard({ name: "Fastmail" }, { onSelect, onViewDetails }, { selectionMode: true });
+
+    await user.click(screen.getByRole("button", { name: "更多操作" }));
+    const viewDetailsItem = screen.getByRole("menuitem", { name: "查看详情" });
+    expect(viewDetailsItem).not.toHaveTextContent("Fastmail");
+    await user.click(viewDetailsItem);
+
+    expect(onViewDetails).toHaveBeenCalledWith("sub-1");
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("subscription-card-primary-action")).not.toBeInTheDocument();
   });
 
   it("orders overflow menu actions with matching icons and separates the destructive action", () => {
@@ -536,11 +607,24 @@ describe("SubscriptionCard", () => {
   it("renders buyout purchase dates without relative renewal days", () => {
     renderSubscriptionCard({ billingCycle: "one-time" });
 
-    const metaFlow = expectMetaFlowItemsInOrder("开始: 2026/5/15", "购买日期: 2026/5/15");
+    const metaFlow = expectMetaFlowItemsInOrder("购买日期: 2026/5/15", "持有日均 $39.75");
 
     expect(within(metaFlow).queryByText("28 天后续费")).not.toBeInTheDocument();
     expect(within(metaFlow).queryByText("到期: 2026/6/15")).not.toBeInTheDocument();
-    expect(within(metaFlow).queryByText(/日均/)).not.toBeInTheDocument();
+    expect(screen.getAllByText("长期有效").length).toBeGreaterThan(0);
+  });
+
+  it("keeps incurred buyout cost visible for paused and cancelled records but hides future purchases", () => {
+    const paused = renderSubscriptionCard({ billingCycle: "one-time", status: "paused" });
+    expect(screen.getByText("持有日均 $39.75")).toBeInTheDocument();
+    paused.unmount();
+
+    const cancelled = renderSubscriptionCard({ billingCycle: "one-time", status: "cancelled" });
+    expect(screen.getByText("持有日均 $39.75")).toBeInTheDocument();
+    cancelled.unmount();
+
+    renderSubscriptionCard({ billingCycle: "one-time", startDate: assertDateOnly("2026-05-19"), nextBillingDate: assertDateOnly("2026-05-19") });
+    expect(screen.queryByText(/持有日均/)).not.toBeInTheDocument();
   });
 
   it("renders overdue active subscriptions with the expired status treatment", () => {
@@ -550,11 +634,29 @@ describe("SubscriptionCard", () => {
     const expiredDateText = screen.getByText("已过期 3 天");
     const card = statusBadge?.closest(".group");
 
-    expect(statusBadge).toHaveClass("bg-destructive/10", "text-destructive", "border-destructive/20");
-    expect(expiredDateText.closest("div")).toHaveClass("text-destructive");
-    expect(card).toHaveClass("border-destructive/40");
+    expect(statusBadge).toHaveClass("bg-muted", "text-secondary-foreground", "border-border");
+    expect(expiredDateText.closest("div")).toHaveClass("text-card-caption");
+    expect(card).toHaveClass("border-border", "bg-card", "hover:bg-card-hover");
+    expect(card).not.toHaveClass("border-destructive/40");
     expectMetaFlowItemsInOrder("开始: 2026/5/15", "到期: 2026/5/15", "已过期 3 天");
   });
+
+  it.each(["active", "trial", "expired", "paused", "cancelled"] as const)(
+    "keeps the selected surface and hover feedback for %s subscriptions even near a billing date",
+    (status) => {
+      renderSubscriptionCard({
+        status,
+        nextBillingDate: assertDateOnly("2026-05-20"),
+        trialEndDate: status === "trial" ? assertDateOnly("2026-05-19") : undefined,
+      }, {}, { selectionMode: true, selected: true });
+
+      const card = screen.getByTestId("subscription-card");
+      expect(card).toHaveAttribute("aria-checked", "true");
+      expect(card).toHaveClass("border-primary", "bg-card-selected", "hover:bg-card-selected");
+      expect(card).not.toHaveClass("border-warning/40");
+      expect(within(card).getByRole("button", { name: "更多操作" })).toBeEnabled();
+    },
+  );
 
   it("does not render relative renewal days for overdue paused subscriptions", () => {
     renderSubscriptionCard({ status: "paused", nextBillingDate: assertDateOnly("2026-05-12") });
@@ -564,6 +666,15 @@ describe("SubscriptionCard", () => {
     expectMetaFlowItemsInOrder("开始: 2026/5/15", "到期: 2026/5/12");
     expect(within(metaFlow).queryByText("-6 天后续费")).not.toBeInTheDocument();
     expect(within(metaFlow).queryByText("已过期 6 天")).not.toBeInTheDocument();
+  });
+
+  it("keeps future inactive subscriptions neutral instead of applying renewal warning", () => {
+    renderSubscriptionCard({ status: "paused", nextBillingDate: assertDateOnly("2026-05-20") });
+
+    const card = screen.getByTestId("subscription-card");
+    expect(card).toHaveClass("border-border", "bg-card", "hover:bg-card-hover");
+    expect(card).not.toHaveClass("border-warning/40");
+    expect(screen.queryByText("2 天后续费")).not.toBeInTheDocument();
   });
 
   it("does not render relative renewal days for overdue cancelled subscriptions", () => {

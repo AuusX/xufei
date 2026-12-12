@@ -5,6 +5,7 @@ package main
 
 import (
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,8 @@ func TestPublicAPITokenLifecycleAndReadRoutes(t *testing.T) {
 	expiryDate := addDateOnly(today, 8)
 	renewal := createRouteTestSubscription(t, app, user.Id, map[string]interface{}{
 		"name":                         "Renewal Plan",
+		"balance":                      "0",
+		"balanceCurrency":              "EUR",
 		"status":                       "active",
 		"startDate":                    "",
 		"nextBillingDate":              renewalDate,
@@ -167,6 +170,13 @@ func TestPublicAPITokenLifecycleAndReadRoutes(t *testing.T) {
 	if strings.Contains(listPublicRes.Body.String(), `"user"`) {
 		t.Fatalf("public API subscription DTO must not expose owner relation: %#v", listBody.Subscriptions[0])
 	}
+	if _, err := parsePublicSubscriptionCursorPayload(*listBody.NextCursor); err != nil {
+		t.Fatalf("public API must keep the legacy created/id cursor: %v", err)
+	}
+	nextPublicRes := serveTestRequest(t, app, http.MethodGet, "/api/public/v1/subscriptions?limit=1&cursor="+url.QueryEscape(*listBody.NextCursor), "", publicToken)
+	if nextPublicRes.Code != http.StatusOK {
+		t.Fatalf("expected public API legacy cursor to remain readable, got %d: %s", nextPublicRes.Code, nextPublicRes.Body.String())
+	}
 
 	listAllRes := serveTestRequest(t, app, http.MethodGet, "/api/public/v1/subscriptions?limit=3", "", publicToken)
 	if listAllRes.Code != http.StatusOK {
@@ -202,6 +212,11 @@ func TestPublicAPITokenLifecycleAndReadRoutes(t *testing.T) {
 	dueRes := serveTestRequest(t, app, http.MethodGet, "/api/public/v1/due?days=30", "", publicToken)
 	if dueRes.Code != http.StatusOK {
 		t.Fatalf("expected public due 200, got %d: %s", dueRes.Code, dueRes.Body.String())
+	}
+	for _, body := range []string{listAllRes.Body.String(), detailRes.Body.String(), dueRes.Body.String()} {
+		if !strings.Contains(body, `"balance":"0"`) || !strings.Contains(body, `"balanceCurrency":"EUR"`) {
+			t.Fatalf("authorized public API lost balance pair: %s", body)
+		}
 	}
 	dueBody := decodeAPISuccessDataForTest[publicAPIDueResponse](t, dueRes.Body.Bytes())
 	if dueBody.Days != 30 || len(dueBody.Items) != 3 {

@@ -4,13 +4,20 @@
  * 从 carpool-page.tsx 拆出以控制单文件长度。这里只管渲染与交互，草稿结构和保存前校验在
  * carpool-draft.ts，输入框上限与那边的 LIMITS 保持一致（后端 zod 和上游 costSharingSchema 会拒收超限值）。
  */
-import { Loader2, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { AlertTriangle, Loader2, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import type { CarpoolBillingCycle, CarpoolMemberStatus, CarpoolSplitMode } from "@/custom/carpool/api";
-import { LIMITS, parseAmount, type Draft, type DraftMember } from "@/custom/carpool/carpool-draft";
+import {
+  isMemberAmountEdited,
+  LIMITS,
+  parseAmount,
+  resolveMemberCurrency,
+  type Draft,
+  type DraftMember,
+} from "@/custom/carpool/carpool-draft";
 
 const STATUS_OPTIONS: Array<{ value: CarpoolMemberStatus; label: string }> = [
   { value: "active", label: "使用中" },
@@ -34,7 +41,10 @@ export interface CarpoolEditorProps {
   currency: string;
   saving: boolean;
   removing: boolean;
-  cnyToCurrency: (cny: number) => number;
+  conflictMessage?: string | null;
+  reloadingLatest?: boolean;
+  onReloadLatest?: () => void;
+  cnyToCurrency: (cny: number, targetCurrency: string) => number | null;
   onAccount: (account: string) => void;
   onCardLast4: (cardLast4: string) => void;
   onToggleEnabled: (enabled: boolean) => void;
@@ -43,7 +53,7 @@ export interface CarpoolEditorProps {
   onRemoveMember: (memberKey: string) => void;
   onUpdateMember: (memberKey: string, patch: Partial<DraftMember>) => void;
   onRenewMember: (memberId: string) => void;
-  /** 正在续费的成员 id；只让那一行转圈，而不是整屏按钮一起变灰。 */
+  /** 正在续费的成员 id；只让那一行转圈，且续费进行中禁止并发保存。 */
   renewingMemberId: string | null;
   onRemoveFromPlan: () => void;
   onCancel: () => void;
@@ -51,9 +61,36 @@ export interface CarpoolEditorProps {
 }
 
 export function CarpoolEditor(props: CarpoolEditorProps) {
-  const { draft, currency, saving } = props;
+  const { draft, currency, saving, conflictMessage, reloadingLatest = false } = props;
+  const mutating = saving || props.renewingMemberId !== null || reloadingLatest;
+
   return (
     <div className="space-y-4">
+      {conflictMessage ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{conflictMessage}（当前未保存草稿已保留，点击「加载最新数据」后将用服务端最新版本覆盖草稿）</span>
+          </div>
+          {props.onReloadLatest ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 shrink-0 text-xs"
+              disabled={mutating}
+              onClick={props.onReloadLatest}
+            >
+              {reloadingLatest ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="mr-1 h-3.5 w-3.5" />}
+              加载最新数据
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>
           <Label className="text-xs">车辆信息 · gpt账号</Label>
@@ -82,13 +119,49 @@ export function CarpoolEditor(props: CarpoolEditorProps) {
         </div>
       </div>
       {!draft.enabled && draft.members.length > 0 ? (
-        <p className="text-xs text-muted-foreground">已关闭拼车：车友信息会保留，只是这辆车不再计入「进行中的拼车」。</p>
+        <div
+          className={
+            draft.collectionReminderEnabled
+              ? "flex items-start gap-2 rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+              : "text-xs text-muted-foreground"
+          }
+        >
+          {draft.collectionReminderEnabled ? <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /> : null}
+          <span>
+            {draft.collectionReminderEnabled
+              ? "已关闭拼车：车友信息会保留，但不再计入应收与「进行中的拼车」；保存后也会同时关闭该订阅已开启的家庭收款提醒（保留提前天数）。后续重新启用拼车时不会自动重开家庭收款提醒，如需恢复请前往订阅页手动打开。"
+              : "已关闭拼车：车友信息会保留，不再计入应收与「进行中的拼车」；若该订阅开启了家庭收款提醒，保存后也会同时关闭（保留提前天数），后续重新启用拼车不会自动重开，需前往订阅页手动打开。"}
+          </span>
+        </div>
       ) : null}
 
       <div className="space-y-3">
         {draft.members.map((member) => {
+          const targetCurrency = resolveMemberCurrency(member, currency);
+          const amountEdited = isMemberAmountEdited(member);
           const cny = parseAmount(member.amountCny);
-          const preview = cny !== null && currency !== "CNY" ? `≈ ${formatMoney(props.cnyToCurrency(cny), currency)}` : "";
+          let preview = "";
+          let previewWarning = false;
+          if (draft.splitMode === "custom") {
+            if (!amountEdited && member.persistedCustomAmount !== undefined) {
+              if (targetCurrency && (targetCurrency !== "CNY" || member.persistedAmountCny === null)) {
+                const missingInitialCnyRate =
+                  member.initialAmountCny === "" && member.persistedCustomAmount !== 0 && targetCurrency !== "CNY";
+                preview = missingInitialCnyRate
+                  ? `保持原值 ${member.persistedCustomAmount} ${targetCurrency}（缺少 CNY/${targetCurrency} 汇率，暂不折算人民币）`
+                  : `保持原值 ${member.persistedCustomAmount} ${targetCurrency}`;
+                previewWarning = missingInitialCnyRate;
+              }
+            } else if (cny !== null && targetCurrency && targetCurrency !== "CNY") {
+              const converted = cny === 0 ? 0 : props.cnyToCurrency(cny, targetCurrency);
+              if (converted === null || !Number.isFinite(converted)) {
+                preview = `缺少 CNY/${targetCurrency} 汇率，无法反算为 ${targetCurrency}（请待汇率恢复后再修改金额）`;
+                previewWarning = true;
+              } else {
+                preview = `≈ ${formatMoney(converted, targetCurrency)}`;
+              }
+            }
+          }
           const renewing = props.renewingMemberId !== null && props.renewingMemberId === member.id;
           return (
             <div key={member.key} className="rounded-md border p-3">
@@ -96,7 +169,13 @@ export function CarpoolEditor(props: CarpoolEditorProps) {
                 <span className="text-xs font-medium text-muted-foreground">车友</span>
                 <div className="flex items-center gap-3">
                   {member.id ? (
-                    <Button variant="outline" size="sm" className="h-7 text-xs" disabled={renewing} onClick={() => { if (member.id) props.onRenewMember(member.id); }}>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 text-xs"
+                      disabled={mutating}
+                      onClick={() => { if (member.id) props.onRenewMember(member.id); }}
+                    >
                       {renewing ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="mr-1 h-3.5 w-3.5" />} 续费
                     </Button>
                   ) : null}
@@ -105,6 +184,7 @@ export function CarpoolEditor(props: CarpoolEditorProps) {
                     size="icon"
                     aria-label="删除车友"
                     className="h-7 w-7"
+                    disabled={mutating}
                     onClick={() => {
                       // 和「续费」挨着，误点代价是整行资料没了——所以要二次确认。
                       if (window.confirm(`删除车友${member.name.trim() ? `「${member.name.trim()}」` : ""}？他的到期日、微信、金额都会一起删除。`)) {
@@ -145,9 +225,22 @@ export function CarpoolEditor(props: CarpoolEditorProps) {
                     disabled={draft.splitMode !== "custom"}
                     value={member.amountCny}
                     placeholder={draft.splitMode === "custom" ? "¥ 0.00" : "均摊自动计算"}
-                    onChange={(e) => props.onUpdateMember(member.key, { amountCny: e.target.value })}
+                    onChange={(e) =>
+                      props.onUpdateMember(member.key, {
+                        amountCny: e.target.value,
+                        amountEdited: member.initialAmountCny === undefined || e.target.value.trim() !== member.initialAmountCny,
+                      })
+                    }
                   />
-                  {preview ? <div className="mt-0.5 text-[11px] text-muted-foreground">{preview}</div> : null}
+                  {preview ? (
+                    <div
+                      className={`mt-0.5 text-[11px] ${
+                        previewWarning ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"
+                      }`}
+                    >
+                      {preview}
+                    </div>
+                  ) : null}
                 </div>
                 <div>
                   <Label className="text-xs">扣费周期</Label>
@@ -207,16 +300,16 @@ export function CarpoolEditor(props: CarpoolEditorProps) {
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" disabled={draft.members.length >= LIMITS.members} onClick={props.onAddMember}>
+          <Button variant="outline" size="sm" disabled={draft.members.length >= LIMITS.members || mutating} onClick={props.onAddMember}>
             <Plus className="mr-1 h-4 w-4" /> 添加车友
           </Button>
-          <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-destructive" disabled={props.removing} onClick={props.onRemoveFromPlan}>
+          <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-destructive" disabled={props.removing || mutating} onClick={props.onRemoveFromPlan}>
             <Trash2 className="mr-1 h-4 w-4" /> 移出计划
           </Button>
         </div>
         <div className="flex items-center gap-2">
           <Button variant="ghost" size="sm" onClick={props.onCancel} disabled={saving}>取消</Button>
-          <Button size="sm" onClick={props.onSave} disabled={saving}>
+          <Button size="sm" onClick={props.onSave} disabled={mutating}>
             {saving ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : null}
             保存
           </Button>

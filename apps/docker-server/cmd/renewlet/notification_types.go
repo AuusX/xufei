@@ -33,6 +33,8 @@ const (
 	dingtalkMessageTypeText         = "text"
 	dingtalkTitleTemplateMaxRunes   = 500
 	dingtalkContentTemplateMaxRunes = 20000
+	emailSubjectMaxRunes            = 120
+	emailIntroMaxRunes              = 500
 	discordContentMaxRunes          = 2000
 )
 
@@ -60,6 +62,7 @@ type appSettings struct {
 	ThemeVariant                       string                    `json:"themeVariant"`
 	ThemeCustomColor                   themeCustomColor          `json:"themeCustomColor"`
 	ShowExpired                        bool                      `json:"showExpired"`
+	ShowLunarCalendar                  bool                      `json:"showLunarCalendar"`
 	LocalePreference                   string                    `json:"localePreference"`
 	DefaultCurrency                    string                    `json:"defaultCurrency"`
 	PublicStatusCurrency               string                    `json:"publicStatusCurrency"`
@@ -103,6 +106,8 @@ type appSettings struct {
 	SMTPReplyTo                        string                    `json:"smtpReplyTo"`
 	NotifyMultipleAddresses            bool                      `json:"notifyMultipleAddresses"`
 	RecipientEmail                     string                    `json:"recipientEmail"`
+	EmailSubject                       string                    `json:"emailSubject"`
+	EmailIntro                         string                    `json:"emailIntro"`
 	BarkServerURL                      string                    `json:"barkServerUrl"`
 	BarkDeviceKey                      string                    `json:"barkDeviceKey"`
 	BarkSilentPush                     bool                      `json:"barkSilentPush"`
@@ -174,11 +179,12 @@ type notificationCostSharingPayload struct {
 
 // notificationMessage 是渠道发送层消费的统一消息。
 type notificationMessage struct {
-	Title      string                    `json:"title"`
-	Content    string                    `json:"content"`
-	Timestamp  string                    `json:"timestamp"`
-	Items      []notificationContentItem `json:"items,omitempty"`
-	HasPayload bool                      `json:"hasPayload"`
+	EmailPreview bool                      `json:"-"`
+	Title        string                    `json:"title"`
+	Content      string                    `json:"content"`
+	Timestamp    string                    `json:"timestamp"`
+	Items        []notificationContentItem `json:"items,omitempty"`
+	HasPayload   bool                      `json:"hasPayload"`
 }
 
 type channelFailure struct {
@@ -334,7 +340,7 @@ type notificationJobResultMessage struct {
 	Items      []notificationContentItem `json:"items"`
 }
 
-type notificationJobResult struct {
+type notificationJobMetadata struct {
 	Source         string                        `json:"source"`
 	Reason         *string                       `json:"reason"`
 	Force          bool                          `json:"force"`
@@ -342,8 +348,18 @@ type notificationJobResult struct {
 	TriggeredAtUTC string                        `json:"triggeredAtUtc"`
 	Schedule       localScheduleOccurrence       `json:"schedule"`
 	Settings       notificationJobResultSettings `json:"settings"`
-	Message        notificationJobResultMessage  `json:"message"`
 	Channels       jobChannels                   `json:"channels"`
+}
+
+// 重试只读取有界元数据；公开 DTO 在历史查询时连接完整消息，不复用持久化结构充当响应契约。
+type notificationJobResult struct {
+	notificationJobMetadata
+	Message notificationJobResultMessage `json:"message"`
+}
+
+type notificationJobStoredResult struct {
+	notificationJobMetadata
+	MessageChunkCount int `json:"messageChunkCount"`
 }
 
 // notificationHistoryJob 是前端历史面板消费的任务 DTO。
@@ -471,6 +487,7 @@ func defaultAppSettings() appSettings {
 		ThemeVariant:                       "emerald",
 		ThemeCustomColor:                   themeCustomColor{H: 160, S: 84, L: 39},
 		ShowExpired:                        true,
+		ShowLunarCalendar:                  false,
 		LocalePreference:                   string(autoLocalePreference),
 		DefaultCurrency:                    "CNY",
 		PublicStatusCurrency:               "inherit",
@@ -481,7 +498,7 @@ func defaultAppSettings() appSettings {
 		OnlineIconSources:                  defaultOnlineIconSourceSettings(),
 		AIRecognition: aiRecognitionSettings{
 			ProviderType:           aiProviderTypeOpenAI,
-			TransportProtocol:      aiProtocolOpenAIChat,
+			TransportProtocol:      aiProtocolOpenAIResponses,
 			Model:                  "",
 			ModelInputMode:         "select",
 			BaseURL:                "",

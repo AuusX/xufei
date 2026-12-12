@@ -19,6 +19,8 @@ type UpdateSetting = <K extends keyof AppSettings>(key: K, value: AppSettings[K]
 
 export interface SettingsFormController {
   settings: AppSettings;
+  savedLocalePreference: AppSettings["localePreference"];
+  emailCopyErrors: { subject: boolean; intro: boolean } | null;
   secretStatus: SettingsSecretStatus;
   clearSecret: (key: SettingsSecretKey) => void;
   effectiveThemeMode: ThemeMode;
@@ -30,7 +32,7 @@ export interface SettingsFormController {
   categoryUsageCount: Map<string, number>;
   rates: ExchangeRates;
   activeRateProvider: ExchangeRateProvider | "builtin";
-  ratesLoading: boolean;
+  ratesRefreshPending: boolean;
   lastUpdated: Date | null;
   ratesError: string | null;
   ratesErrorDetails: RawErrorResponseDetails | null;
@@ -69,8 +71,13 @@ export interface SettingsFormController {
   telegramBotCommands: SettingsTelegramBotCommandsController;
   authSecurity: SettingsAuthSecurityController;
   password: PasswordChangeController;
+  oidcEnabled?: boolean | undefined;
   passwordResetEnabled: boolean;
   externalIntegrationsDisabled: boolean;
   sensitiveAccountActionsDisabled: boolean;
   sensitiveAccountActionsDemoDisabled: boolean;
+  appStatusHasError: boolean;
+  appStatusHasData: boolean;
+  appStatusIsRefreshing: boolean;
+  retryAppStatus: () => Promise<unknown>;
 }

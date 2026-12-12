@@ -4,13 +4,41 @@ import { createDefaultAppSettings } from "../settings-defaults";
 import {
   applySettingsSecretUpdates,
   appSettingsSchema,
+  appSettingsSecretStatus,
   persistedSettingsBackupSchema,
+  settingsResponseSchema,
   settingsUpdateBodySchema,
   toEditableAppSettings,
   toPublicAppSettings,
 } from "./settings";
 
 describe("settings schema", () => {
+  it("keeps email copy optional in stored settings and validates Unicode code points before delivery", () => {
+    const copy = { emailSubject: "🌏".repeat(120), emailIntro: "🌏".repeat(498) + "\n文" };
+    expect(settingsUpdateBodySchema.parse(copy)).toEqual(copy);
+    expect(createDefaultAppSettings()).toMatchObject({ emailSubject: "", emailIntro: "" });
+    expect(persistedSettingsBackupSchema.parse({ localePreference: "auto" })).toEqual({ localePreference: "auto" });
+    for (const subject of [`${copy.emailSubject}字`, "\nSubject", "x\ty", "x\u0085", "x\u2028", "x\u2029", null]) {
+      expect(settingsUpdateBodySchema.safeParse({ emailSubject: subject }).success).toBe(false);
+    }
+    expect(settingsUpdateBodySchema.safeParse({ emailIntro: `${copy.emailIntro}!` }).success).toBe(false);
+    expect(settingsUpdateBodySchema.safeParse({ emailIntro: null }).success).toBe(false);
+  });
+
+  it("accepts both complete settings projections and rejects a partial or malformed email response", () => {
+    const settings = createDefaultAppSettings();
+    const base = toPublicAppSettings(settings, false);
+    const response = (fields: Record<string, unknown>) => settingsResponseSchema.safeParse({
+      ok: true, data: { settings: { ...base, ...fields }, secretStatus: appSettingsSecretStatus(settings) },
+    }).success;
+    expect(response({})).toBe(true);
+    expect(response({ emailSubject: "", emailIntro: "" })).toBe(true);
+    expect(response({ emailSubject: "" })).toBe(false);
+    expect(response({ emailIntro: "" })).toBe(false);
+    expect(response({ emailSubject: null, emailIntro: "" })).toBe(false);
+    expect(response({ unknown: true })).toBe(false);
+  });
+
   it("uses Frankfurter as the default exchange-rate provider", () => {
     const defaults = createDefaultAppSettings();
     expect(defaults.exchangeRateProvider).toBe("frankfurter");
@@ -36,6 +64,13 @@ describe("settings schema", () => {
     expect(settingsUpdateBodySchema.safeParse({ subscriptionPriceReferenceCurrency: "usd" }).success).toBe(false);
     expect(settingsUpdateBodySchema.safeParse({ subscriptionPriceReferenceCurrency: "USDT" }).success).toBe(false);
     expect(settingsUpdateBodySchema.safeParse({ subscriptionPriceReferenceEnabled: "true" }).success).toBe(false);
+  });
+
+  it("defaults the Chinese lunar calendar helper to off and validates boolean patches", () => {
+    expect(createDefaultAppSettings().showLunarCalendar).toBe(false);
+    expect(settingsUpdateBodySchema.parse({ showLunarCalendar: true }).showLunarCalendar).toBe(true);
+    expect(settingsUpdateBodySchema.safeParse({ showLunarCalendar: "true" }).success).toBe(false);
+    expect(persistedSettingsBackupSchema.parse({ localePreference: "auto" }).showLunarCalendar).toBeUndefined();
   });
 
   it("accepts online App icon source settings with App Store enabled by default", () => {
@@ -113,6 +148,31 @@ describe("settings schema", () => {
       defaultCurrency: "USD",
       builtInIconSources: { thesvg: { enabled: false } },
       onlineIconSources: { appStore: { storefronts: ["cn"] } },
+    });
+  });
+
+  it("accepts legacy AI settings in backups and returns canonical transport", () => {
+    const parsed = persistedSettingsBackupSchema.parse({
+      localePreference: "auto",
+      aiRecognition: {
+        provider: "openai",
+        transportProtocol: "openai-chat",
+        model: "gpt-6.1-sol",
+        modelInputMode: "manual",
+        baseUrl: "https://gateway.example.com/v1",
+        apiKey: "sk-legacy",
+        defaultThinkingControl: { provider: "openai", effort: "minimal" },
+      },
+    });
+
+    expect(parsed.aiRecognition).toEqual({
+      providerType: "openai",
+      transportProtocol: "openai-responses",
+      model: "gpt-6.1-sol",
+      modelInputMode: "manual",
+      baseUrl: "https://gateway.example.com/v1",
+      apiKey: "sk-legacy",
+      defaultThinkingControl: null,
     });
   });
 

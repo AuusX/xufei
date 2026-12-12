@@ -137,6 +137,16 @@ func executeSubscriptionDerivedMutation(e *core.RecordEvent, kind subscriptionDe
 			}
 			before = persisted.Clone()
 		}
+		if kind == subscriptionDerivedUpdate {
+			// 版本前置条件必须能识别同一毫秒内的连续编辑；不增加查询，复用事务事实快照。
+			stamp := time.Now().UTC().Truncate(time.Millisecond)
+			previous := before.GetDateTime("updated").Time().UTC().Truncate(time.Millisecond)
+			if !stamp.After(previous) {
+				stamp = previous.Add(time.Millisecond)
+			}
+			value, _ := types.ParseDateTime(stamp)
+			e.Record.SetRaw("updated", value)
+		}
 		originalApp := e.App
 		e.App = txApp
 		defer func() { e.App = originalApp }()
@@ -258,6 +268,9 @@ func normalizeSubscriptionRecordWithApp(app core.App, record *core.Record) error
 }
 
 func normalizeSubscriptionRecordWithSettings(record *core.Record, mirrorSettings appSettings) error {
+	if err := normalizeSubscriptionBalanceRecord(record); err != nil {
+		return err
+	}
 	name := strings.TrimSpace(record.GetString("name"))
 	if name == "" {
 		return errors.New("SUBSCRIPTION_NAME_REQUIRED")
@@ -476,15 +489,20 @@ func normalizeNotificationJobRecord(record *core.Record) error {
 	if resultText == "" || resultText == "null" || resultText == "{}" {
 		record.Set("result", emptyJSONPayload{})
 	} else {
-		var result notificationJobResult
+		var result notificationJobStoredResult
 		if err := decodeStrictJSONBytesInto(resultData, &result, defaultAppLocale, false); err != nil {
 			return fmt.Errorf("NOTIFICATION_RESULT_INVALID: %w", err)
 		}
 		if result.Source != "cron" {
 			return errors.New("NOTIFICATION_RESULT_SOURCE_INVALID")
 		}
-		// 写入边界仍收敛为当前 cron result；历史读路径不再替旧 result 做兼容重塑。
-		record.Set("result", normalizeNotificationJobResult(result))
+		if result.MessageChunkCount <= 0 {
+			return errors.New("NOTIFICATION_MESSAGE_SNAPSHOT_REQUIRED")
+		}
+		// 持久化校验只接受分离后的元数据；消息数量不再参与这个有界字段，也不接受旧内嵌消息。
+		result.Settings.EnabledChannels = uniqueValidChannels(result.Settings.EnabledChannels)
+		result.Channels = normalizeJobChannels(result.Channels)
+		record.Set("result", result)
 	}
 	return nil
 }
