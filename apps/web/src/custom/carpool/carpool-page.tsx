@@ -96,9 +96,12 @@ function expiryBadge(member: CarpoolMember): { text: string; className: string }
   return { text: `到期 ${expiry}`, className: "text-muted-foreground" };
 }
 
-function memberPayText(member: CarpoolMember, currency: string): string {
-  if (member.monthlyAmountCny != null) return `${formatCny(member.monthlyAmountCny)}/月`;
-  return `${formatMoney(member.amount, currency)}/月`;
+function memberPayText(member: CarpoolMember, sub: Pick<CarpoolSubscription, "currency" | "splitMode">): string {
+  if (sub.splitMode === "custom") {
+    if (member.monthlyAmountCny != null) return `${formatCny(member.monthlyAmountCny)}/月`;
+    return `${formatMoney(member.amount, member.currency ?? sub.currency)}/月`;
+  }
+  return `${formatMoney(member.amount, sub.currency)}/月`;
 }
 
 export default function CarpoolPage() {
@@ -366,10 +369,15 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
   // 只让正在续费的那一行转圈；并同步在表单里阻止与保存并发提交。
   const renewingMemberId = renewMemberMutation.isPending ? renewMemberMutation.variables?.memberId ?? null : null;
 
+  const toCny = (amount: number, fromCurrency: string) =>
+    fromCurrency === CNY ? amount : convert(amount, fromCurrency, CNY);
+  const fromCny = (cny: number, targetCurrency: string) =>
+    targetCurrency === CNY ? cny : convert(cny, CNY, targetCurrency);
+
   const startEditing = (subscription: CarpoolSubscription) => {
     editingSubIdRef.current = subscription.id;
     setEditingSession({ subscriptionId: subscription.id, name: subscription.name, currency: subscription.currency });
-    setDraft(toDraft(subscription, (amount) => convert(amount, subscription.currency, CNY)));
+    setDraft(toDraft(subscription, toCny));
     setConflictMessage(null);
   };
 
@@ -389,7 +397,7 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
         return;
       }
       setEditingSession({ subscriptionId: latestSub.id, name: latestSub.name, currency: latestSub.currency });
-      setDraft(toDraft(latestSub, (amount) => convert(amount, latestSub.currency, CNY)));
+      setDraft(toDraft(latestSub, toCny));
       setConflictMessage(null);
       toast.success("已加载最新数据");
     } catch (error) {
@@ -405,7 +413,7 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
   const save = () => {
     if (!draft || !editingSession || saveMembersMutation.isPending || renewMemberMutation.isPending || reloadingLatest) return;
     // 校验放在这里而不是「静默丢掉不合格的成员」；expectedUpdatedAt 来自冻结草稿，不被后台刷新覆盖。
-    const built = buildMembersPayload(draft, (cny) => convert(cny, CNY, editingSession.currency));
+    const built = buildMembersPayload(draft, fromCny);
     if (!built.ok) {
       toast.error("还不能保存", { description: built.message });
       return;
@@ -517,7 +525,7 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
               conflictMessage={conflictMessage}
               reloadingLatest={reloadingLatest}
               onReloadLatest={() => void reloadLatest()}
-              cnyToCurrency={(cny) => round2(convert(cny, CNY, editingSession.currency))}
+              cnyToCurrency={(cny, targetCurrency) => round2(fromCny(cny, targetCurrency))}
               onAccount={(account) => setDraft((c) => (c ? { ...c, account } : c))}
               onCardLast4={(cardLast4) => setDraft((c) => (c ? { ...c, cardLast4 } : c))}
               onToggleEnabled={(enabled) => setDraft((c) => (c ? { ...c, enabled } : c))}
@@ -597,7 +605,7 @@ function CarCard({ subscription: sub, onManage }: { subscription: CarpoolSubscri
                     {statusChip ? <span className="shrink-0 rounded bg-muted px-1 text-[11px] text-muted-foreground">{statusChip}</span> : null}
                   </span>
                   <span className="flex shrink-0 items-center gap-2 text-muted-foreground">
-                    <span>{memberPayText(member, sub.currency)}</span>
+                    <span>{memberPayText(member, sub)}</span>
                     {badge ? <span className={`rounded px-1 text-[11px] ${badge.className}`}>{badge.text}</span> : null}
                   </span>
                 </div>

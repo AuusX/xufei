@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyRenewedMemberToDraft,
   buildMembersPayload,
+  newDraftMember,
   parseAmount,
   parseCount,
   toDraft,
@@ -198,5 +199,211 @@ describe("toDraft & applyRenewedMemberToDraft", () => {
       VERSION_1,
     );
     expect(staleSynced.expectedUpdatedAt).toBe("2026-08-17T00:09:00.000Z");
+  });
+
+  it("does not reverse-convert or overwrite 6-decimal EUR customAmount when only editing WeChat, toggling, or renewing", () => {
+    const subscription = {
+      id: "s_usd_eur",
+      name: "ChatGPT Team",
+      logo: null,
+      price: 30,
+      currency: "USD",
+      status: "active",
+      nextBillingDate: "2026-09-01",
+      updatedAt: VERSION_1,
+      account: null,
+      cardLast4: null,
+      enabled: true,
+      collectionReminderEnabled: true,
+      splitMode: "custom",
+      yourShare: 10,
+      members: [
+        {
+          id: "m_with_cny",
+          name: "Alice",
+          currency: "EUR",
+          customAmount: 10.123456,
+          amount: 10.12,
+          joinDate: "2026-07-05",
+          expiryDate: "2026-08-05",
+          status: "expired",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: "2026-08-05",
+          reminderDays: 5,
+          wechat: "old_wx",
+          email: null,
+          amountCny: 72,
+          monthlyAmountCny: 72,
+          collectible: false,
+        },
+        {
+          id: "m_family_only",
+          name: "Bob",
+          currency: "EUR",
+          customAmount: 10.123456,
+          amount: 10.12,
+          joinDate: null,
+          expiryDate: null,
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: null,
+          reminderDays: -1,
+          wechat: null,
+          email: null,
+          amountCny: null,
+          monthlyAmountCny: null,
+          collectible: true,
+        },
+      ],
+    } satisfies CarpoolSubscription;
+
+    const toCnyCalls: Array<{ amount: number; currency: string }> = [];
+    const builtDraft = toDraft(subscription, (amount, fromCurrency) => {
+      toCnyCalls.push({ amount, currency: fromCurrency });
+      return fromCurrency === "EUR" ? amount * 7.6 : amount * 7.2;
+    });
+
+    // 仅来自家庭共享的 EUR 成员必须按 EUR（而非订阅 USD）折算展示，且不标记为已编辑
+    expect(toCnyCalls).toEqual([{ amount: 10.123456, currency: "EUR" }]);
+    expect(builtDraft.members[0]?.amountCny).toBe("72");
+    expect(builtDraft.members[1]?.amountCny).toBe("76.94");
+    expect(builtDraft.collectionReminderEnabled).toBe(true);
+
+    // 仅改微信号、切换开关、弹窗内续费后再保存：不得把 10.123456 反向换汇成 9.47，也不得把 76.94 写为真实 amountCny
+    const editedDraft: Draft = {
+      ...applyRenewedMemberToDraft(
+        builtDraft,
+        "m_with_cny",
+        { newExpiry: "2026-09-05", updatedAt: VERSION_2 },
+        VERSION_1,
+      ),
+      enabled: false,
+    };
+    editedDraft.members[0] = { ...editedDraft.members[0]!, wechat: "new_wx" };
+
+    const result = buildMembersPayload(editedDraft, (n) => n / 7.6);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(result.payload.expectedUpdatedAt).toBe(VERSION_2);
+    expect(result.payload.enabled).toBe(false);
+    expect(result.payload.members[0]).toMatchObject({ id: "m_with_cny", wechat: "new_wx", expiryDate: "2026-09-05" });
+    expect("customAmount" in result.payload.members[0]!).toBe(false);
+    expect("amountCny" in result.payload.members[0]!).toBe(false);
+    expect("customAmount" in result.payload.members[1]!).toBe(false);
+    expect("amountCny" in result.payload.members[1]!).toBe(false);
+  });
+
+  it("reverse-converts explicit CNY edits by member.currency ?? sub.currency, allows zeroing and adding, and blocks missing custom amounts", () => {
+    const subscription = {
+      id: "s_multi_cur",
+      name: "Family Plan",
+      logo: null,
+      price: 30,
+      currency: "USD",
+      status: "active",
+      nextBillingDate: "2026-09-01",
+      updatedAt: VERSION_1,
+      account: null,
+      cardLast4: null,
+      enabled: true,
+      splitMode: "custom",
+      yourShare: 10,
+      members: [
+        {
+          id: "m_eur",
+          name: "Alice",
+          currency: "EUR",
+          customAmount: 10.123456,
+          amount: 10.12,
+          joinDate: null,
+          expiryDate: null,
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: null,
+          reminderDays: -1,
+          wechat: null,
+          email: null,
+          amountCny: 72,
+          monthlyAmountCny: 72,
+          collectible: true,
+        },
+        {
+          id: "m_sub_cur",
+          name: "Bob",
+          customAmount: 10,
+          amount: 10,
+          joinDate: null,
+          expiryDate: null,
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: null,
+          reminderDays: -1,
+          wechat: null,
+          email: null,
+          amountCny: 72,
+          monthlyAmountCny: 72,
+          collectible: true,
+        },
+      ],
+    } satisfies CarpoolSubscription;
+
+    const ratesToCny: Record<string, number> = { USD: 7.2, EUR: 7.6, CNY: 1 };
+    const fromCny = (cny: number, targetCurrency: string) => cny / (ratesToCny[targetCurrency] ?? 1);
+    const toCny = (amount: number, fromCurrency: string) => amount * (ratesToCny[fromCurrency] ?? 1);
+
+    const builtDraft = toDraft(subscription, toCny);
+    // 显式编辑 EUR 成员人民币为 76 -> 按 EUR 7.6 反算成 10（不是按 USD 7.2 反算成 10.56）
+    builtDraft.members[0] = { ...builtDraft.members[0]!, amountCny: "76", amountEdited: true };
+    // 显式清零 Bob -> amountCny=0, customAmount=0
+    builtDraft.members[1] = { ...builtDraft.members[1]!, amountCny: "0", amountEdited: true };
+    // 新增成员（无独立币种）-> 按订阅 USD 7.2 反算成 10
+    builtDraft.members.push({ ...newDraftMember(), name: "Charlie", amountCny: "72" });
+
+    const built = buildMembersPayload(builtDraft, fromCny);
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+
+    expect(built.payload.members[0]).toMatchObject({ id: "m_eur", amountCny: 76, customAmount: 10 });
+    expect(built.payload.members[1]).toMatchObject({ id: "m_sub_cur", amountCny: 0, customAmount: 0 });
+    expect(built.payload.members[2]).toMatchObject({ name: "Charlie", amountCny: 72, customAmount: 10 });
+
+    // 原本在均摊模式下没有保存过 customAmount 的成员，切回自定义未填金额时必须拦截
+    const equalSub = {
+      ...subscription,
+      splitMode: "equal" as const,
+      members: [
+        {
+          id: "m_no_custom",
+          name: "Bob",
+          amount: 15,
+          joinDate: null,
+          expiryDate: null,
+          status: "active" as const,
+          billingCycle: "monthly" as const,
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: null,
+          reminderDays: -1,
+          wechat: null,
+          email: null,
+          amountCny: null,
+          monthlyAmountCny: null,
+          collectible: true,
+        },
+      ],
+    } satisfies CarpoolSubscription;
+    const switched = { ...toDraft(equalSub, toCny), splitMode: "custom" as const };
+    const blocked = buildMembersPayload(switched, fromCny);
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) expect(blocked.message).toContain("付款金额");
   });
 });

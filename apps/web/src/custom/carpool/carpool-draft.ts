@@ -20,7 +20,17 @@ export interface DraftMember {
   key: string;
   id?: string;
   name: string;
+  /** 家庭共享侧设置的成员币种（缺失时沿用订阅币种）。 */
+  currency?: string;
   amountCny: string;
+  /** 打开草稿时输入框的初始文本；未显式编辑时用于判断是否保持服务端原值。 */
+  initialAmountCny?: string;
+  /** 打开草稿时服务端已保存的家庭共享 customAmount（按 member.currency ?? sub.currency 计价）。 */
+  persistedCustomAmount?: number;
+  /** 打开草稿时服务端已保存的真实支付人民币 amountCny（null 表示无真实人民币录入，仅折算展示）。 */
+  persistedAmountCny?: number | null;
+  /** 是否在编辑器里显式修改过付款金额输入框。 */
+  amountEdited?: boolean;
   joinDate: string;
   expiryDate: string;
   status: CarpoolMemberStatus;
@@ -35,6 +45,10 @@ export interface DraftMember {
 export interface Draft {
   /** 打开编辑弹窗时冻结的订阅 updatedAt 版本；提交时原样作为 expectedUpdatedAt 发送。 */
   expectedUpdatedAt: string;
+  /** 订阅主币种，供成员未单独设置币种时做汇率反算与预览。 */
+  currency?: string;
+  /** 订阅当前是否开启了上游家庭收款提醒，用于在关闭拼车时提示副作用。 */
+  collectionReminderEnabled?: boolean;
   enabled: boolean;
   splitMode: CarpoolSplitMode;
   account: string;
@@ -91,29 +105,70 @@ export function newDraftMember(): DraftMember {
   };
 }
 
-/** 订阅视图 → 草稿（冻结打开时的 updatedAt 版本）。金额优先用成员实付人民币原值，没有才用订阅货币金额换算回人民币。 */
-export function toDraft(subscription: CarpoolSubscription, subToCny: (amount: number) => number): Draft {
+/** 成员金额实际计价币种：优先成员自带币种，否则回落到订阅币种。 */
+export function resolveMemberCurrency(
+  member: Pick<DraftMember, "currency">,
+  subscriptionCurrency?: string,
+): string {
+  return member.currency ?? subscriptionCurrency ?? "";
+}
+
+/**
+ * 判断该成员在草稿中是否被显式修改了付款金额：
+ * - 新建成员或手动构造的草稿（无 initialAmountCny）视为已编辑，保留既有调用兼容；
+ * - 从服务端视图生成的草稿只有用户改动了输入框（或显式标记 amountEdited）才触发换汇写回。
+ */
+export function isMemberAmountEdited(
+  member: Pick<DraftMember, "amountCny" | "initialAmountCny" | "amountEdited">,
+): boolean {
+  if (member.amountEdited === true) return true;
+  if (member.initialAmountCny === undefined) return true;
+  return member.amountCny.trim() !== member.initialAmountCny;
+}
+
+/**
+ * 订阅视图 → 草稿（冻结打开时的 updatedAt 版本）。
+ * 金额优先展示成员实付人民币原值，没有才按成员币种（member.currency ?? sub.currency）折算回人民币仅作展示；
+ * 未显式编辑金额时绝不把自动折算值回写为真实支付额，也不反向换汇覆盖家庭共享的六位精度金额。
+ */
+export function toDraft(
+  subscription: CarpoolSubscription,
+  toCny: (amount: number, fromCurrency: string) => number,
+): Draft {
   return {
     expectedUpdatedAt: subscription.updatedAt,
+    currency: subscription.currency,
+    collectionReminderEnabled: subscription.collectionReminderEnabled ?? false,
     enabled: subscription.enabled,
     splitMode: subscription.splitMode,
     account: subscription.account ?? "",
     cardLast4: subscription.cardLast4 ?? "",
-    members: subscription.members.map((member) => toDraftMember(member, subToCny)),
+    members: subscription.members.map((member) => toDraftMember(member, subscription.currency, toCny)),
   };
 }
 
-function toDraftMember(member: CarpoolMember, subToCny: (amount: number) => number): DraftMember {
+function toDraftMember(
+  member: CarpoolMember,
+  subscriptionCurrency: string,
+  toCny: (amount: number, fromCurrency: string) => number,
+): DraftMember {
+  const memberCurrency = member.currency ?? subscriptionCurrency;
   const cny = member.amountCny != null
     ? member.amountCny
     : member.customAmount != null
-      ? round2(subToCny(member.customAmount))
+      ? round2(toCny(member.customAmount, memberCurrency))
       : null;
+  const amountCnyText = cny != null ? String(cny) : "";
   return {
     key: member.id,
     id: member.id,
     name: member.name,
-    amountCny: cny != null ? String(cny) : "",
+    ...(member.currency ? { currency: member.currency } : {}),
+    amountCny: amountCnyText,
+    initialAmountCny: amountCnyText,
+    ...(member.customAmount !== undefined ? { persistedCustomAmount: member.customAmount } : {}),
+    persistedAmountCny: member.amountCny,
+    amountEdited: false,
     joinDate: member.joinDate ?? "",
     // 用生效到期日：开「自动计算到期」时 expiryDate 可能还是切换前的旧值，直接显示会和卡片对不上。
     expiryDate: member.effectiveExpiry ?? member.expiryDate ?? "",
@@ -169,12 +224,13 @@ function memberLabel(member: DraftMember, index: number): string {
 /**
  * 草稿 → 接口负载，附带保存前校验。
  *
- * 金额**不分摊模式一律回传**：切到「均摊」再保存时，如果不带上金额，之前填的自定义金额会被清空，
- * 而界面上还灰显着旧数字，用户根本看不出来钱没了。
+ * - 未显式编辑金额的既有成员：省略 `amountCny` 与 `customAmount`，由后端原样保留家庭共享的六位精度
+ *   `customAmount`、成员币种与原始 `amount_cny`（或 `null`）；切到「均摊」再保存也不会把旧自定义金额清掉。
+ * - 显式编辑人民币金额（或新增成员）：按 `member.currency ?? draft.currency` 反算 `customAmount`，允许清零。
  */
 export function buildMembersPayload(
   draft: Draft,
-  cnyToCurrency: (cny: number) => number,
+  cnyToCurrency: (cny: number, targetCurrency: string) => number,
 ): BuildPayloadResult {
   const expectedUpdatedAt = draft.expectedUpdatedAt.trim();
   if (!expectedUpdatedAt) {
@@ -191,12 +247,28 @@ export function buildMembersPayload(
     if (name.length > LIMITS.name) return { ok: false, message: `${memberLabel(member, index)}的姓名超过 ${LIMITS.name} 个字` };
 
     const amountText = member.amountCny.trim();
-    const amount = amountText ? parseAmount(amountText) : null;
-    if (amountText && amount === null) {
-      return { ok: false, message: `${memberLabel(member, index)}的付款金额填写有误（只能填 0 或正数，最多两位小数）` };
-    }
-    // 上游契约：custom 模式下每位成员都必须有金额，漏填会写出让订阅接口整体 500 的数据。
-    if (draft.splitMode === "custom" && amount === null) {
+    const amountEdited = isMemberAmountEdited(member);
+    let amountPatch: { amountCny?: number | null; customAmount?: number } = {};
+
+    if (amountEdited) {
+      const amount = amountText ? parseAmount(amountText) : null;
+      if (amountText && amount === null) {
+        return { ok: false, message: `${memberLabel(member, index)}的付款金额填写有误（只能填 0 或正数，最多两位小数）` };
+      }
+      // 上游契约：custom 模式下每位成员都必须有金额，漏填会写出让订阅接口整体 500 的数据。
+      if (draft.splitMode === "custom" && amount === null) {
+        return { ok: false, message: `「自定义金额」模式下，${memberLabel(member, index)}必须填写付款金额` };
+      }
+      if (amount !== null) {
+        const targetCurrency = resolveMemberCurrency(member, draft.currency);
+        amountPatch = {
+          amountCny: amount,
+          customAmount: round2(cnyToCurrency(amount, targetCurrency)),
+        };
+      } else if (member.initialAmountCny !== undefined && member.persistedAmountCny != null) {
+        amountPatch = { amountCny: null };
+      }
+    } else if (draft.splitMode === "custom" && member.persistedCustomAmount === undefined) {
       return { ok: false, message: `「自定义金额」模式下，${memberLabel(member, index)}必须填写付款金额` };
     }
 
@@ -219,7 +291,7 @@ export function buildMembersPayload(
     members.push({
       ...(member.id ? { id: member.id } : {}),
       name,
-      ...(amount !== null ? { amountCny: amount, customAmount: round2(cnyToCurrency(amount)) } : {}),
+      ...amountPatch,
       ...(member.joinDate ? { joinDate: member.joinDate } : {}),
       ...(member.expiryDate ? { expiryDate: member.expiryDate } : {}),
       status: member.status,

@@ -60,11 +60,11 @@ export interface CarpoolMemberView extends Omit<CostSharingMember, "customAmount
   customAmount?: number | undefined;
   /** 成员的月均分摊金额（订阅货币）：自定义金额按成员扣费周期折算成月均，均摊份额按月均总价平分。 */
   amount: number;
-  /** 成员实付人民币的月均值（= amountCny 按成员扣费周期折算）；用于「成员应收合计」等月度口径展示。amountCny 仍是整期原值，供编辑回填。 */
+  /** 成员实付人民币的月均值（仅自定义金额模式下由 amountCny 按成员扣费周期折算；均摊模式为 null）。amountCny 仍是整期原值，供切回自定义时回填。 */
   monthlyAmountCny: number | null;
   /** 实际到期日：开启自动计算时由上车时间+周期得出，否则用手填的到期时间。 */
   effectiveExpiry: string | null;
-  /** 这个月是否收得到他的钱（在车上且未过期）；暂停/已过期的不计入应收，也不抵扣「你承担」。 */
+  /** 这个月是否收得到他的钱（拼车已启用、在车上且未过期）；关闭拼车或暂停/已过期的不计入应收，也不抵扣「你承担」。 */
   collectible: boolean;
 }
 
@@ -85,6 +85,8 @@ export interface CarpoolSubscriptionView {
   /** 车辆信息：信用卡尾数（拼车独有）。 */
   cardLast4: string | null;
   enabled: boolean;
+  /** 上游家庭共享是否已开启收款提醒（用于关闭拼车时给用户明确提示）。 */
+  collectionReminderEnabled?: boolean | undefined;
   splitMode: CostSharingSplitMode;
   members: CarpoolMemberView[];
   /** 你自己承担的月均份额（= 月均总价 − 各成员应收合计，下限 0）。 */
@@ -212,12 +214,15 @@ function buildSubscriptionView(
     const amount = costSharing.splitMode === "custom"
       ? roundMoney(carpoolAmountToMonthly(rawAmount, meta.billingCycle, meta.customDays))
       : rawAmount;
+    // 均摊模式必须按当前订阅金额均分，不能套用历史自定义 amountCny；但 meta.amountCny 原值仍保留供切回自定义时找回。
     const monthlyAmountCny =
-      meta.amountCny != null ? roundMoney(carpoolAmountToMonthly(meta.amountCny, meta.billingCycle, meta.customDays)) : null;
+      costSharing.splitMode === "custom" && meta.amountCny != null
+        ? roundMoney(carpoolAmountToMonthly(meta.amountCny, meta.billingCycle, meta.customDays))
+        : null;
     const effectiveExpiry =
       meta.autoCalcExpiry && meta.joinDate ? addCycle(meta.joinDate, meta.billingCycle, meta.customDays) : meta.expiryDate;
-    // 暂停/已过期的车友这个月收不到钱：不计入应收，也不抵扣「你承担」（他那份由你先垫着）。
-    const collectible = meta.status === "active" && (!effectiveExpiry || effectiveExpiry >= today);
+    // 关闭拼车或暂停/已过期的车友这个月收不到钱：不计入应收，也不抵扣「你承担」（由你全额承担）。
+    const collectible = costSharing.enabled && meta.status === "active" && (!effectiveExpiry || effectiveExpiry >= today);
     if (collectible) memberTotal += amount;
     const customAmount = member.customAmount === undefined ? undefined : moneyToNumber(member.customAmount);
     return { ...member, ...meta, customAmount, amount, monthlyAmountCny, effectiveExpiry, collectible };
@@ -234,6 +239,7 @@ function buildSubscriptionView(
     account: carMetaMap.get(row.id)?.account ?? null,
     cardLast4: carMetaMap.get(row.id)?.cardLast4 ?? null,
     enabled: costSharing.enabled,
+    collectionReminderEnabled: Boolean(costSharing.collectionReminder?.enabled),
     splitMode: costSharing.splitMode,
     members,
     yourShare: Math.max(roundMoney(monthlyPrice - memberTotal), 0),
@@ -250,11 +256,18 @@ function computeStats(subscriptions: CarpoolSubscriptionView[]): CarpoolPlanStat
     receivableByCurrency[currency] = roundMoney((receivableByCurrency[currency] ?? 0) + amount);
   };
   for (const sub of subscriptions) {
-    if (sub.enabled && sub.members.length > 0) activeCars += 1;
+    if (!sub.enabled) continue;
+    if (sub.members.length > 0) activeCars += 1;
     for (const member of sub.members) {
       if (!member.collectible) continue;
-      if (member.monthlyAmountCny != null) add("CNY", member.monthlyAmountCny);
-      else add(member.currency ?? sub.currency, member.amount);
+      if (sub.splitMode === "equal") {
+        // 均摊金额是按订阅币种月均总价平分得出的，不套用历史自定义 amountCny 或成员独立币种。
+        add(sub.currency, member.amount);
+      } else if (member.monthlyAmountCny != null) {
+        add("CNY", member.monthlyAmountCny);
+      } else {
+        add(member.currency ?? sub.currency, member.amount);
+      }
     }
   }
   return {

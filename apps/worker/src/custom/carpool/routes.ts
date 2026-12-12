@@ -67,7 +67,7 @@ const memberInputSchema = z
     reminderDays: z.number().int().min(-1).max(365).optional(),
     wechat: z.string().trim().max(100).optional(),
     email: z.string().trim().max(200).optional(),
-    amountCny: z.number().finite().nonnegative().max(1_000_000_000).optional(),
+    amountCny: z.number().finite().nonnegative().max(1_000_000_000).nullable().optional(),
   })
   .strict();
 

@@ -29,9 +29,9 @@ export interface CarpoolMember {
   wechat: string | null;
   email: string | null;
   amountCny: number | null;
-  /** 成员实付人民币的月均值（按成员扣费周期折算）；用于卡片/合计的按月展示。amountCny 仍是整期原值，供编辑回填。 */
+  /** 成员实付人民币的月均值（仅自定义金额模式下按成员扣费周期折算；均摊模式为 null）。amountCny 仍是整期原值，供切回自定义时回填。 */
   monthlyAmountCny: number | null;
-  /** 这个月是否收得到他的钱（在车上且未过期）；暂停/已过期的不计入应收，也不抵扣「你承担」。 */
+  /** 这个月是否收得到他的钱（拼车已启用、在车上且未过期）；关闭拼车或暂停/已过期的不计入应收，也不抵扣「你承担」。 */
   collectible: boolean;
 }
 
@@ -49,6 +49,8 @@ export interface CarpoolSubscription {
   account: string | null;
   cardLast4: string | null;
   enabled: boolean;
+  /** 上游家庭共享是否已开启收款提醒（用于关闭拼车时提示副作用）。 */
+  collectionReminderEnabled?: boolean;
   splitMode: CarpoolSplitMode;
   members: CarpoolMember[];
   /** 你自己承担的月均份额。 */
@@ -87,12 +89,14 @@ export interface CarpoolMemberDraft {
   reminderDays?: number;
   wechat?: string;
   email?: string;
-  amountCny?: number;
+  amountCny?: number | null;
 }
 
 export interface SaveCarpoolMembersInput {
   expectedUpdatedAt: string;
   enabled: boolean;
+  /** 上游家庭共享是否已开启收款提醒（用于关闭拼车时提示副作用）。 */
+  collectionReminderEnabled?: boolean;
   splitMode: CarpoolSplitMode;
   account?: string;
   cardLast4?: string;

@@ -24,10 +24,16 @@ const toastMocks = vi.hoisted(() => ({
   error: vi.fn(),
 }));
 
+const RATES_TO_CNY: Record<string, number> = { CNY: 1, USD: 7.2, EUR: 7.6 };
+
 vi.mock("@/components/header", () => ({ Header: () => <div data-testid="header" /> }));
 vi.mock("@/custom/carpool/notification-dialog", () => ({ NotificationDialog: () => null }));
 vi.mock("@/hooks/use-exchange-rates", () => ({
-  useExchangeRates: () => ({ convert: (amount: number) => amount, error: null }),
+  useExchangeRates: () => ({
+    convert: (amount: number, from: string, to: string) =>
+      (amount * (RATES_TO_CNY[from] ?? 1)) / (RATES_TO_CNY[to] ?? 1),
+    error: null,
+  }),
 }));
 vi.mock("@/components/ui/sonner", () => ({ toast: toastMocks }));
 vi.mock("@/custom/carpool/api", async (importOriginal) => ({
@@ -258,5 +264,150 @@ describe("CarpoolPage draft version freeze, conflict preservation, and cache inv
       SUB_ID,
       expect.objectContaining({ expectedUpdatedAt: V1, account: "keep-on-renew-conflict@example.com" }),
     );
+  });
+
+  it("preserves EUR 6-decimal amount on contact-only save and converts explicit CNY edits using member currency with matching preview", async () => {
+    const usdSub = makeSubscription({
+      currency: "USD",
+      price: 30,
+      collectionReminderEnabled: true,
+      members: [
+        {
+          id: "m_eur_cny",
+          name: "Alice",
+          currency: "EUR",
+          customAmount: 10.123456,
+          amount: 10.12,
+          joinDate: "2026-07-05",
+          expiryDate: "2026-09-05",
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: "2026-09-05",
+          reminderDays: 5,
+          wechat: "alice_old",
+          email: null,
+          amountCny: 72,
+          monthlyAmountCny: 72,
+          collectible: true,
+        },
+        {
+          id: "m_eur_null",
+          name: "Bob",
+          currency: "EUR",
+          customAmount: 5.555555,
+          amount: 5.56,
+          joinDate: null,
+          expiryDate: null,
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: null,
+          reminderDays: -1,
+          wechat: null,
+          email: null,
+          amountCny: null,
+          monthlyAmountCny: null,
+          collectible: true,
+        },
+      ],
+    });
+    apiMocks.fetchCarpoolPlanDetail.mockResolvedValue(makePlanDetail(usdSub));
+    apiMocks.fetchCarpoolSubscriptions.mockResolvedValue([usdSub]);
+
+    const { unmount } = await openPlanAndEditor();
+
+    // 卡片外与弹窗内：未修改金额时展示保留原值（含六位精度与 EUR 币种），不出现错误 USD 换算
+    expect(screen.getByText("保持原值 10.123456 EUR")).toBeInTheDocument();
+    expect(screen.getByText("保持原值 5.555555 EUR")).toBeInTheDocument();
+
+    // 仅改 Alice 微信号并保存 -> payload 省略两位成员的 customAmount 和 amountCny
+    const wechatInputs = screen.getAllByPlaceholderText("微信号");
+    fireEvent.change(wechatInputs[0]!, { target: { value: "alice_new" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(apiMocks.saveCarpoolMembers).toHaveBeenCalledTimes(1));
+    const untouchedPayload = apiMocks.saveCarpoolMembers.mock.calls[0]?.[1] as {
+      members: Array<Record<string, unknown>>;
+    };
+    expect(untouchedPayload.members[0]).toMatchObject({ id: "m_eur_cny", wechat: "alice_new" });
+    expect(untouchedPayload.members[0]).not.toHaveProperty("customAmount");
+    expect(untouchedPayload.members[0]).not.toHaveProperty("amountCny");
+    expect(untouchedPayload.members[1]).not.toHaveProperty("customAmount");
+    expect(untouchedPayload.members[1]).not.toHaveProperty("amountCny");
+
+    // 重新打开弹窗，显式修改 Alice 为 76 CNY（按 EUR 7.6 预览并提交 10.00 EUR），显式清零 Bob 为 0
+    unmount();
+    apiMocks.saveCarpoolMembers.mockClear();
+    await openPlanAndEditor();
+
+    const amountInputs = screen.getAllByPlaceholderText("¥ 0.00");
+    fireEvent.change(amountInputs[0]!, { target: { value: "76" } });
+    fireEvent.change(amountInputs[1]!, { target: { value: "0" } });
+
+    expect(screen.getByText("≈ 10.00 EUR")).toBeInTheDocument();
+    expect(screen.getByText("≈ 0.00 EUR")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(apiMocks.saveCarpoolMembers).toHaveBeenCalledTimes(1));
+    const editedPayload = apiMocks.saveCarpoolMembers.mock.calls[0]?.[1] as {
+      members: Array<Record<string, unknown>>;
+    };
+    expect(editedPayload.members[0]).toMatchObject({ id: "m_eur_cny", amountCny: 76, customAmount: 10 });
+    expect(editedPayload.members[1]).toMatchObject({ id: "m_eur_null", amountCny: 0, customAmount: 0 });
+  });
+
+  it("warns explicitly about disabling family collection reminder when turning carpool off, and renders equal-split and member-currency amounts accurately on cards", async () => {
+    const equalSub = makeSubscription({
+      currency: "USD",
+      price: 30,
+      splitMode: "equal",
+      yourShare: 15,
+      collectionReminderEnabled: true,
+      members: [
+        {
+          id: "m_equal",
+          name: "Alice",
+          currency: "EUR",
+          customAmount: 10.123456,
+          amount: 15,
+          joinDate: null,
+          expiryDate: null,
+          status: "active",
+          billingCycle: "monthly",
+          customDays: null,
+          autoCalcExpiry: false,
+          effectiveExpiry: null,
+          reminderDays: -1,
+          wechat: null,
+          email: null,
+          amountCny: 72,
+          monthlyAmountCny: null,
+          collectible: true,
+        },
+      ],
+    });
+    apiMocks.fetchCarpoolPlanDetail.mockResolvedValue(makePlanDetail(equalSub));
+    apiMocks.fetchCarpoolSubscriptions.mockResolvedValue([equalSub]);
+
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "进入" }));
+
+    // 均摊卡片展示订阅币种均摊价 15.00 USD/月，不展示历史 ¥72.00/月 或 EUR
+    expect(await screen.findByText("15.00 USD/月")).toBeInTheDocument();
+    expect(screen.queryByText("¥72.00/月")).toBeNull();
+
+    // 打开弹窗并关闭「启用拼车」，必须明确提示同时关闭家庭收款提醒、保留提前天数且重新启用需去订阅页手动打开
+    fireEvent.click(screen.getByText("ChatGPT Team"));
+    await screen.findByText("管理拼车 · ChatGPT Team");
+
+    const enableSwitch = screen.getByRole("switch", { name: "启用拼车" });
+    fireEvent.click(enableSwitch);
+
+    const warningText = await screen.findByText(/同时关闭该订阅已开启的家庭收款提醒/);
+    expect(warningText).toHaveTextContent("保留提前天数");
+    expect(warningText).toHaveTextContent("订阅页手动打开");
   });
 });

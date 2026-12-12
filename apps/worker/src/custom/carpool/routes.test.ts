@@ -363,4 +363,97 @@ describe("carpool routes auth, isolation, and optimistic locking", () => {
     });
     expect(afterDetail.data.plan.subscriptions[0]?.members[0]?.effectiveExpiry).toBe("2026-09-05");
   });
+
+  it("preserves 6-decimal customAmount/currency/amount_cny when omitted over HTTP and supports explicit zero or null amountCny", async () => {
+    const { db, env, request } = setup();
+    const sub = await seedSubscription(env, USER_A, "sub_http_precision", {
+      name: "Pro USD",
+      price: "30",
+      currency: "USD",
+      cost_sharing_json: JSON.stringify({
+        enabled: true,
+        splitMode: "custom",
+        collectionReminder: { enabled: true, reminderDays: 4 },
+        members: [
+          { id: "m1", name: "Alice", currency: "EUR", customAmount: "10.123456" },
+          { id: "m2", name: "Bob", currency: "EUR", customAmount: "5.5" },
+        ],
+      }),
+      cost_sharing_collection_reminder_enabled: 1,
+      cost_sharing_next_collection_reminder_date: "2026-08-25",
+    });
+
+    db.prepare(
+      `INSERT INTO carpool_member_meta
+        (user_id, subscription_id, member_id, wechat, amount_cny, created_at, updated_at)
+       VALUES (?, ?, 'm1', 'old_wx', 72, '2026-08-01T00:00:00.000Z', '2026-08-01T00:00:00.000Z')`,
+    ).run(USER_A, sub.id);
+
+    const planRes = await request("POST", "/api/custom/carpool/plans", { name: "精度测试计划" });
+    const planId = ((await planRes.json()) as { data: { plan: { id: string } } }).data.plan.id;
+    await request("POST", `/api/custom/carpool/plans/${planId}/subscriptions`, { subscriptionId: sub.id });
+
+    // 省略 customAmount 与 amountCny 只改微信号：保留六位精度、EUR 币种、72 与 null
+    const saveUntouched = await request("PUT", `/api/custom/carpool/subscriptions/${sub.id}/members`, {
+      expectedUpdatedAt: sub.updated_at,
+      enabled: true,
+      splitMode: "custom",
+      members: [
+        { id: "m1", name: "Alice", wechat: "new_wx" },
+        { id: "m2", name: "Bob", wechat: "bob_wx" },
+      ],
+    });
+    expect(saveUntouched.status).toBe(200);
+    const v2 = ((await saveUntouched.json()) as { data: { updatedAt: string } }).data.updatedAt;
+
+    const detailAfterUntouched = (await (await request("GET", `/api/custom/carpool/plans/${planId}`)).json()) as {
+      data: {
+        plan: {
+          subscriptions: Array<{
+            collectionReminderEnabled?: boolean;
+            members: Array<{ id: string; currency?: string; customAmount?: number; amountCny: number | null; wechat: string | null }>;
+          }>;
+        };
+      };
+    };
+    const subView = detailAfterUntouched.data.plan.subscriptions[0]!;
+    expect(subView.collectionReminderEnabled).toBe(true);
+    expect(subView.members).toEqual([
+      expect.objectContaining({ id: "m1", currency: "EUR", customAmount: 10.123456, amountCny: 72, wechat: "new_wx" }),
+      expect.objectContaining({ id: "m2", currency: "EUR", customAmount: 5.5, amountCny: null, wechat: "bob_wx" }),
+    ]);
+
+    // 显式清零（0）与显式清空 amountCny（null）
+    const saveExplicit = await request("PUT", `/api/custom/carpool/subscriptions/${sub.id}/members`, {
+      expectedUpdatedAt: v2,
+      enabled: true,
+      splitMode: "equal",
+      members: [
+        { id: "m1", name: "Alice", customAmount: 0, amountCny: 0 },
+        { id: "m2", name: "Bob", amountCny: null },
+      ],
+    });
+    expect(saveExplicit.status).toBe(200);
+
+    const detailAfterExplicit = (await (await request("GET", `/api/custom/carpool/plans/${planId}`)).json()) as {
+      data: {
+        plan: {
+          stats: { receivableByCurrency: Record<string, number> };
+          subscriptions: Array<{
+            yourShare: number;
+            members: Array<{ id: string; customAmount?: number; amountCny: number | null; monthlyAmountCny: number | null; amount: number }>;
+          }>;
+        };
+      };
+    };
+    expect(detailAfterExplicit.data.plan.stats.receivableByCurrency).toEqual({ USD: 20 });
+    expect(detailAfterExplicit.data.plan.subscriptions[0]?.yourShare).toBe(10);
+    expect(detailAfterExplicit.data.plan.subscriptions[0]?.members[0]).toMatchObject({
+      id: "m1",
+      customAmount: 0,
+      amountCny: 0,
+      monthlyAmountCny: null,
+      amount: 10,
+    });
+  });
 });

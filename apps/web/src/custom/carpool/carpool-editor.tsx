@@ -10,7 +10,14 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import type { CarpoolBillingCycle, CarpoolMemberStatus, CarpoolSplitMode } from "@/custom/carpool/api";
-import { LIMITS, parseAmount, type Draft, type DraftMember } from "@/custom/carpool/carpool-draft";
+import {
+  isMemberAmountEdited,
+  LIMITS,
+  parseAmount,
+  resolveMemberCurrency,
+  type Draft,
+  type DraftMember,
+} from "@/custom/carpool/carpool-draft";
 
 const STATUS_OPTIONS: Array<{ value: CarpoolMemberStatus; label: string }> = [
   { value: "active", label: "使用中" },
@@ -37,7 +44,7 @@ export interface CarpoolEditorProps {
   conflictMessage?: string | null;
   reloadingLatest?: boolean;
   onReloadLatest?: () => void;
-  cnyToCurrency: (cny: number) => number;
+  cnyToCurrency: (cny: number, targetCurrency: string) => number;
   onAccount: (account: string) => void;
   onCardLast4: (cardLast4: string) => void;
   onToggleEnabled: (enabled: boolean) => void;
@@ -112,13 +119,37 @@ export function CarpoolEditor(props: CarpoolEditorProps) {
         </div>
       </div>
       {!draft.enabled && draft.members.length > 0 ? (
-        <p className="text-xs text-muted-foreground">已关闭拼车：车友信息会保留，只是这辆车不再计入「进行中的拼车」。</p>
+        <div
+          className={
+            draft.collectionReminderEnabled
+              ? "flex items-start gap-2 rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+              : "text-xs text-muted-foreground"
+          }
+        >
+          {draft.collectionReminderEnabled ? <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /> : null}
+          <span>
+            {draft.collectionReminderEnabled
+              ? "已关闭拼车：车友信息会保留，但不再计入应收与「进行中的拼车」；保存后也会同时关闭该订阅已开启的家庭收款提醒（保留提前天数）。后续重新启用拼车时不会自动重开家庭收款提醒，如需恢复请前往订阅页手动打开。"
+              : "已关闭拼车：车友信息会保留，不再计入应收与「进行中的拼车」；若该订阅开启了家庭收款提醒，保存后也会同时关闭（保留提前天数），后续重新启用拼车不会自动重开，需前往订阅页手动打开。"}
+          </span>
+        </div>
       ) : null}
 
       <div className="space-y-3">
         {draft.members.map((member) => {
+          const targetCurrency = resolveMemberCurrency(member, currency);
+          const amountEdited = isMemberAmountEdited(member);
           const cny = parseAmount(member.amountCny);
-          const preview = cny !== null && currency !== "CNY" ? `≈ ${formatMoney(props.cnyToCurrency(cny), currency)}` : "";
+          let preview = "";
+          if (draft.splitMode === "custom") {
+            if (!amountEdited && member.persistedCustomAmount !== undefined) {
+              if (targetCurrency && (targetCurrency !== "CNY" || member.persistedAmountCny === null)) {
+                preview = `保持原值 ${member.persistedCustomAmount} ${targetCurrency}`;
+              }
+            } else if (cny !== null && targetCurrency && targetCurrency !== "CNY") {
+              preview = `≈ ${formatMoney(props.cnyToCurrency(cny, targetCurrency), targetCurrency)}`;
+            }
+          }
           const renewing = props.renewingMemberId !== null && props.renewingMemberId === member.id;
           return (
             <div key={member.key} className="rounded-md border p-3">
@@ -182,7 +213,12 @@ export function CarpoolEditor(props: CarpoolEditorProps) {
                     disabled={draft.splitMode !== "custom"}
                     value={member.amountCny}
                     placeholder={draft.splitMode === "custom" ? "¥ 0.00" : "均摊自动计算"}
-                    onChange={(e) => props.onUpdateMember(member.key, { amountCny: e.target.value })}
+                    onChange={(e) =>
+                      props.onUpdateMember(member.key, {
+                        amountCny: e.target.value,
+                        amountEdited: member.initialAmountCny === undefined || e.target.value.trim() !== member.initialAmountCny,
+                      })
+                    }
                   />
                   {preview ? <div className="mt-0.5 text-[11px] text-muted-foreground">{preview}</div> : null}
                 </div>

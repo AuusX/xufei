@@ -271,8 +271,12 @@ export async function saveCarpoolMembers(
          updated_at = excluded.updated_at`,
     ).bind(userId, subscriptionId, normalizeText(input.account), normalizeText(input.cardLast4), timestamp, timestamp),
     deleteRemovedMembersStatement,
-    ...members.map(({ costMember, input: member }) =>
-      env.DB.prepare(
+    ...members.map(({ costMember, input: member }) => {
+      // 未传 amountCny（undefined）时保留 carpool_member_meta 现有值（可能是实付额或 NULL），
+      // 避免只改联系人/启停/续费时把原 amount_cny 清空，也避免把自动折算 CNY 误写进数据库。
+      const hasAmountCnyUpdate = member.amountCny !== undefined;
+      const amountCnyUpdateClause = hasAmountCnyUpdate ? "\n           amount_cny = excluded.amount_cny," : "";
+      return env.DB.prepare(
         `INSERT INTO carpool_member_meta
            (user_id, subscription_id, member_id, join_date, expiry_date, status, billing_cycle, custom_days, auto_calc_expiry, reminder_days, wechat, email, amount_cny, reminded_for, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
@@ -285,8 +289,7 @@ export async function saveCarpoolMembers(
            auto_calc_expiry = excluded.auto_calc_expiry,
            reminder_days = excluded.reminder_days,
            wechat = excluded.wechat,
-           email = excluded.email,
-           amount_cny = excluded.amount_cny,
+           email = excluded.email,${amountCnyUpdateClause}
            updated_at = excluded.updated_at`,
       ).bind(
         userId,
@@ -304,8 +307,8 @@ export async function saveCarpoolMembers(
         typeof member.amountCny === "number" ? member.amountCny : null,
         timestamp,
         timestamp,
-      ),
-    ),
+      );
+    }),
   ];
 
   try {

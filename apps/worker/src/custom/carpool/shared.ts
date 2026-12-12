@@ -41,7 +41,13 @@ export interface CarpoolMemberInput {
   reminderDays?: number | undefined;
   wechat?: string | undefined;
   email?: string | undefined;
-  amountCny?: number | undefined;
+  /**
+   * 成员实付人民币金额（整期原值）：
+   * - `number`：显式写入（允许 `0`）；
+   * - `null`：显式清空为 `NULL`；
+   * - `undefined`（未传）：保持 `carpool_member_meta.amount_cny` 现有值（新成员则为 `NULL`）。
+   */
+  amountCny?: number | null | undefined;
 }
 
 export function roundMoney(value: number): number {
