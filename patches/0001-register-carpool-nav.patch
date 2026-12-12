@@ -1,26 +1,28 @@
 diff --git a/apps/web/src/App.tsx b/apps/web/src/App.tsx
-index 6de2c316..cad36b8f 100644
+index 6de2c316..2c37695d 100644
 --- a/apps/web/src/App.tsx
 +++ b/apps/web/src/App.tsx
-@@ -22,6 +22,8 @@ const Subscriptions = lazy(lazyRouteLoader("subscriptions"));
+@@ -22,6 +22,9 @@ const Subscriptions = lazy(lazyRouteLoader("subscriptions"));
  const Calendar = lazy(lazyRouteLoader("calendar"));
  const Statistics = lazy(lazyRouteLoader("statistics"));
  const Settings = lazy(lazyRouteLoader("settings"));
-+// 二次开发栏目：拼车（直接懒加载 custom 目录，不进上游 route-resources 注册表）。
++// 二次开发栏目：拼车 / AI 中心（直接懒加载 custom 目录，不进上游 route-resources 注册表）。
 +const Carpool = lazy(() => import("@/custom/carpool/carpool-page"));
++const AICenter = lazy(() => import("@/custom/ai-center/ai-center-page"));
  const Setup = lazy(lazyRouteLoader("setup"));
  const Login = lazy(lazyRouteLoader("login"));
  const Privacy = lazy(lazyRouteLoader("privacy"));
-@@ -51,6 +53,7 @@ export default function App() {
+@@ -51,6 +54,8 @@ export default function App() {
              <Route path="calendar" element={<Calendar />} />
              <Route path="statistics" element={<Statistics />} />
              <Route path="settings" element={<Settings />} />
 +            <Route path="carpool" element={<Carpool />} />
++            <Route path="ai-center" element={<AICenter />} />
              <Route path="admin/users" element={<ProtectedRoute adminOnly><AdminUsers /></ProtectedRoute>} />
            </Route>
            <Route path="/setup" element={<Setup />} />
 diff --git a/apps/web/src/components/header.tsx b/apps/web/src/components/header.tsx
-index 0601e673..7514829b 100644
+index 33cb1cb4..7d023544 100644
 --- a/apps/web/src/components/header.tsx
 +++ b/apps/web/src/components/header.tsx
 @@ -11,7 +11,7 @@
@@ -28,55 +30,99 @@ index 0601e673..7514829b 100644
  import Link, { NavLink } from '@/components/router-link';
  import { useRouter } from '@/lib/router';
 -import { LayoutDashboard, List, CalendarDays, BarChart3, Settings, Sun, Moon, LogOut } from 'lucide-react';
-+import { LayoutDashboard, List, CalendarDays, BarChart3, Settings, Sun, Moon, LogOut, CarFront } from 'lucide-react';
++import { LayoutDashboard, List, CalendarDays, BarChart3, Settings, Sun, Moon, LogOut, CarFront, Bot } from 'lucide-react';
  import { useState } from 'react';
  import type { ReactNode } from 'react';
  import type { SubscriptionFormSubmission } from '@/types/subscription';
-@@ -37,15 +37,16 @@ interface HeaderProps {
+@@ -26,6 +26,7 @@ import { SystemUpdateDialog } from '@/components/system-update-dialog';
+ import { useI18n } from '@/i18n/I18nProvider';
+ import type { MessageKey } from '@/i18n/messages';
+ import { RouteProgress } from '@/components/route-progress';
++import { isCloudflareRuntime } from '@/services/runtime';
+ import { cn } from '@/lib/utils';
+ 
+ interface HeaderProps {
+@@ -37,15 +38,25 @@ interface HeaderProps {
    subscriptionActions?: ReactNode;
  }
  
 -type NavIconKey = "dashboard" | "subscriptions" | "calendar" | "statistics" | "settings";
-+type NavIconKey = "dashboard" | "subscriptions" | "calendar" | "statistics" | "settings" | "carpool";
++type NavIconKey = "dashboard" | "subscriptions" | "calendar" | "statistics" | "settings" | "carpool" | "aiCenter";
  
 -/** 导航项配置：路径 / 文案 / 图标 key。 */
 -const navItems: Array<{ path: string; labelKey: MessageKey; icon: NavIconKey }> = [
++type HeaderNavItem = {
++  path: string;
++  labelKey?: MessageKey;
++  label?: string;
++  icon: NavIconKey;
++  cloudflareOnly?: boolean;
++};
++
 +/** 导航项配置：路径 / 文案 / 图标 key。label 为二次开发栏目提供不入 i18n catalog 的字面文案。 */
-+const navItems: Array<{ path: string; labelKey?: MessageKey; label?: string; icon: NavIconKey }> = [
++const navItems: HeaderNavItem[] = [
    { path: '/', labelKey: 'nav.dashboard', icon: "dashboard" },
    { path: '/subscriptions', labelKey: 'nav.subscriptions', icon: "subscriptions" },
    { path: '/calendar', labelKey: 'nav.calendar', icon: "calendar" },
    { path: '/statistics', labelKey: 'nav.statistics', icon: "statistics" },
    { path: '/settings', labelKey: 'nav.settings', icon: "settings" },
 +  { path: '/carpool', label: '拼车', icon: "carpool" },
++  { path: '/ai-center', label: 'AI 中心', icon: "aiCenter", cloudflareOnly: true },
  ];
  
  function renderNavIcon(icon: NavIconKey, className: string) {
-@@ -60,6 +61,8 @@ function renderNavIcon(icon: NavIconKey, className: string) {
+@@ -60,6 +71,10 @@ function renderNavIcon(icon: NavIconKey, className: string) {
        return <BarChart3 className={className} />;
      case "settings":
        return <Settings className={className} />;
 +    case "carpool":
 +      return <CarFront className={className} />;
++    case "aiCenter":
++      return <Bot className={className} />;
    }
  }
  
-@@ -68,6 +71,8 @@ export function Header({ onAddSubscription, availableTags, subscriptionActions }
+@@ -68,6 +83,10 @@ export function Header({ onAddSubscription, availableTags, subscriptionActions }
    const router = useRouter();
    const { theme, setTheme } = useTheme();
    const { t } = useI18n();
 +  // 二次开发栏目用字面 label，不进 i18n catalog；上游项仍走 t(labelKey)。
 +  const navLabel = (navItem: { labelKey?: MessageKey; label?: string }) => navItem.label ?? (navItem.labelKey ? t(navItem.labelKey) : "");
++  // AI 中心仅在 Cloudflare Worker 运行面提供后端能力，非 Cloudflare 运行面隐藏导航入口。
++  const visibleNavItems = navItems.filter((item) => !item.cloudflareOnly || isCloudflareRuntime);
    const { data: sessionData } = authClient.useSession();
    const [systemDialogOpen, setSystemDialogOpen] = useState(false);
    const isAuthenticated = Boolean(sessionData?.user);
-@@ -132,11 +137,11 @@ export function Header({ onAddSubscription, availableTags, subscriptionActions }
+@@ -95,8 +114,8 @@ export function Header({ onAddSubscription, availableTags, subscriptionActions }
+     <header className={headerLayout.shell} data-testid="app-header">
+       <RouteProgress />
+       <div className={headerLayout.inner} data-testid="app-header-inner">
+-        <div className={headerLayout.primaryCluster}>
+-          <div className={headerLayout.brandCluster}>
++        <div className={cn(headerLayout.primaryCluster, "flex-1")}>
++          <div className={cn(headerLayout.brandCluster, "lg:shrink-0")}>
+             <RenewletBrandMark size="sm" href="/" data-testid="app-header-brand-mark" />
+             <div className={headerLayout.brandTextGroup}>
+               <Link
+@@ -118,17 +137,20 @@ export function Header({ onAddSubscription, availableTags, subscriptionActions }
+             </div>
+           </div>
+ 
+-          <nav className={headerLayout.desktopNav} data-testid="app-header-desktop-nav">
+-            {navItems.map((item) => (
++          <nav
++            className={cn(headerLayout.desktopNav, "overflow-x-auto scrollbar-none [&::-webkit-scrollbar]:hidden")}
++            data-testid="app-header-desktop-nav"
++          >
++            {visibleNavItems.map((item) => (
+               <NavLink
                  key={item.path}
                  href={item.path}
                  end={item.path === "/"}
 -                title={t(item.labelKey)}
+-                className={({ isActive }) => getHeaderDesktopNavLinkClass(isActive)}
 +                title={navLabel(item)}
-                 className={({ isActive }) => getHeaderDesktopNavLinkClass(isActive)}
++                className={({ isActive }) => cn(getHeaderDesktopNavLinkClass(isActive), "shrink-0")}
                >
                  {renderNavIcon(item.icon, headerLayout.desktopNavIcon)}
 -                <span className={headerLayout.desktopNavLabel}>{t(item.labelKey)}</span>
@@ -84,12 +130,123 @@ index 0601e673..7514829b 100644
                </NavLink>
              ))}
            </nav>
-@@ -184,7 +189,7 @@ export function Header({ onAddSubscription, availableTags, subscriptionActions }
-             className={({ isActive }) => getHeaderMobileNavLinkClass(isActive)}
+@@ -167,16 +189,20 @@ export function Header({ onAddSubscription, availableTags, subscriptionActions }
+       </div>
+ 
+       {/* 移动端导航 */}
+-      <nav className={headerLayout.mobileNav} data-testid="app-header-mobile-nav">
+-        {navItems.map((item) => (
++      <nav
++        className={cn(headerLayout.mobileNav, "overflow-x-auto scrollbar-none [&::-webkit-scrollbar]:hidden")}
++        data-testid="app-header-mobile-nav"
++      >
++        {visibleNavItems.map((item) => (
+           <NavLink
+             key={item.path}
+             href={item.path}
+             end={item.path === "/"}
+-            className={({ isActive }) => getHeaderMobileNavLinkClass(isActive)}
++            title={navLabel(item)}
++            className={({ isActive }) => cn(getHeaderMobileNavLinkClass(isActive), "min-w-12 shrink-0 px-1.5 whitespace-nowrap")}
            >
              {renderNavIcon(item.icon, headerLayout.mobileNavIcon)}
 -            {t(item.labelKey)}
-+            {navLabel(item)}
++            <span>{navLabel(item)}</span>
            </NavLink>
          ))}
        </nav>
+diff --git a/apps/web/src/pages/subscriptions.tsx b/apps/web/src/pages/subscriptions.tsx
+index 309e9534..888e73df 100644
+--- a/apps/web/src/pages/subscriptions.tsx
++++ b/apps/web/src/pages/subscriptions.tsx
+@@ -12,7 +12,7 @@
+  * - 页面保留视图模式和布局，不承载业务规则。
+  */
+ 
+-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
++import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+ import { useLocation, useNavigate, useSearchParams } from 'react-router';
+ import { useQueryClient } from '@tanstack/react-query';
+ import { Header } from '@/components/header';
+@@ -45,6 +45,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
+ import type { Subscription, SubscriptionCollectionItem, SubscriptionStatus } from '@/types/subscription';
+ import { BILLING_CYCLES, CYCLE_LABELS, DEFAULT_NOTIFICATION_REMINDER_DAYS, DEFAULT_SETTINGS } from '@/types/subscription';
+ import { Search, Plus, Download, Upload, Sparkles, Eye, X } from 'lucide-react';
++import { toast } from '@/components/ui/sonner';
++import { getDisplayErrorMessage } from '@/lib/display-error';
+ import { cn } from '@/lib/utils';
+ import {
+   DropdownMenu,
+@@ -87,6 +89,14 @@ const SubscriptionBulkVisibilityToolbar = lazy(() => import('@/components/subscr
+ 
+ /** 空订阅数组：用于在数据未加载完成时提供稳定引用，避免 useMemo 依赖抖动。 */
+ const EMPTY_SUBSCRIPTIONS: SubscriptionCollectionItem[] = [];
++const AI_SUBSCRIPTION_ID_PARAM = "aiSubscriptionId";
++
++function parseDeepLinkSubscriptionId(rawValue: string | null): string | null {
++  if (rawValue === null) return null;
++  const trimmed = rawValue.trim();
++  if (!trimmed || trimmed === "." || trimmed === ".." || /[/\\?#\s]/.test(trimmed)) return null;
++  return trimmed;
++}
+ const SORT_OPTION_LABEL_KEYS: Record<SubscriptionSortOption, MessageKey> = {
+   default: "subscriptions.sort.default",
+   renewal_asc: "subscriptions.sort.renewalAsc",
+@@ -266,9 +276,48 @@ const Subscriptions = () => {
+     selectedDetailSubscription,
+     selectedDetailCollectionItem,
+     detailPending,
++    detailError,
+     handleViewDetails,
+     handleDetailDialogOpenChange,
+   } = useSubscriptionDetailDialog(displaySourceSubscriptions);
++  const [pendingAiDeepLinkId, setPendingAiDeepLinkId] = useState<string | null>(null);
++  const consumedAiDeepLinkRef = useRef<string | null>(null);
++  const hasAiSubscriptionParam = searchParams.has(AI_SUBSCRIPTION_ID_PARAM);
++  const rawAiSubscriptionParam = hasAiSubscriptionParam ? searchParams.get(AI_SUBSCRIPTION_ID_PARAM) : null;
++  const handleDetailDialogOpenChangeWithDeepLink = useCallback((nextOpen: boolean) => {
++    if (!nextOpen) setPendingAiDeepLinkId(null);
++    handleDetailDialogOpenChange(nextOpen);
++  }, [handleDetailDialogOpenChange]);
++  useEffect(() => {
++    if (!hasAiSubscriptionParam) {
++      consumedAiDeepLinkRef.current = null;
++      return;
++    }
++    const consumeKey = `${location.key}:${rawAiSubscriptionParam ?? ""}`;
++    if (consumedAiDeepLinkRef.current === consumeKey) return;
++    consumedAiDeepLinkRef.current = consumeKey;
++    const nextParams = new URLSearchParams(searchParams);
++    nextParams.delete(AI_SUBSCRIPTION_ID_PARAM);
++    const nextSearch = nextParams.toString();
++    navigate({ pathname: location.pathname, search: nextSearch ? `?${nextSearch}` : "", hash: location.hash }, { replace: true, state: location.state as unknown });
++    const targetId = parseDeepLinkSubscriptionId(rawAiSubscriptionParam);
++    if (!targetId) {
++      setPendingAiDeepLinkId(null);
++      toast.error(t("error.invalidParams"));
++      return;
++    }
++    setPendingAiDeepLinkId(targetId);
++    handleViewDetails(targetId);
++  }, [handleViewDetails, hasAiSubscriptionParam, location.hash, location.key, location.pathname, location.state, navigate, rawAiSubscriptionParam, searchParams, t]);
++  useEffect(() => {
++    if (!pendingAiDeepLinkId) return;
++    if (!detailDialogOpen) { setPendingAiDeepLinkId(null); return; }
++    if (detailPending) return;
++    if (selectedDetailSubscription?.id === pendingAiDeepLinkId) { setPendingAiDeepLinkId(null); return; }
++    setPendingAiDeepLinkId(null);
++    handleDetailDialogOpenChange(false);
++    toast.error(getDisplayErrorMessage(detailError, t("error.generic")));
++  }, [detailDialogOpen, detailError, detailPending, handleDetailDialogOpenChange, pendingAiDeepLinkId, selectedDetailSubscription, t]);
+   const calendarDialog = useSubscriptionCalendarDialog(displaySourceSubscriptions);
+   const selectedStatus = config.statuses.find((status) => status.value === statusFilter);
+   const statusFilterLabel = statusFilter === "all"
+@@ -690,7 +739,7 @@ const Subscriptions = () => {
+       />
+       <SubscriptionDetailDialog
+         open={detailDialogOpen}
+-        onOpenChange={handleDetailDialogOpenChange}
++        onOpenChange={handleDetailDialogOpenChangeWithDeepLink}
+         subscription={selectedDetailSubscription}
+         loadingPreview={selectedDetailCollectionItem}
+         onEditSubscription={handleEditFromDetail}

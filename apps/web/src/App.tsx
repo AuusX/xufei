@@ -22,8 +22,9 @@ const Subscriptions = lazy(lazyRouteLoader("subscriptions"));
 const Calendar = lazy(lazyRouteLoader("calendar"));
 const Statistics = lazy(lazyRouteLoader("statistics"));
 const Settings = lazy(lazyRouteLoader("settings"));
-// 二次开发栏目：拼车（直接懒加载 custom 目录，不进上游 route-resources 注册表）。
+// 二次开发栏目：拼车 / AI 中心（直接懒加载 custom 目录，不进上游 route-resources 注册表）。
 const Carpool = lazy(() => import("@/custom/carpool/carpool-page"));
+const AICenter = lazy(() => import("@/custom/ai-center/ai-center-page"));
 const Setup = lazy(lazyRouteLoader("setup"));
 const Login = lazy(lazyRouteLoader("login"));
 const Privacy = lazy(lazyRouteLoader("privacy"));
@@ -54,6 +55,7 @@ export default function App() {
             <Route path="statistics" element={<Statistics />} />
             <Route path="settings" element={<Settings />} />
             <Route path="carpool" element={<Carpool />} />
+            <Route path="ai-center" element={<AICenter />} />
             <Route path="admin/users" element={<ProtectedRoute adminOnly><AdminUsers /></ProtectedRoute>} />
           </Route>
           <Route path="/setup" element={<Setup />} />

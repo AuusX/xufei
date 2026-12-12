@@ -11,7 +11,7 @@
 
 import Link, { NavLink } from '@/components/router-link';
 import { useRouter } from '@/lib/router';
-import { LayoutDashboard, List, CalendarDays, BarChart3, Settings, Sun, Moon, LogOut, CarFront } from 'lucide-react';
+import { LayoutDashboard, List, CalendarDays, BarChart3, Settings, Sun, Moon, LogOut, CarFront, Bot } from 'lucide-react';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
 import type { SubscriptionFormSubmission } from '@/types/subscription';
@@ -26,6 +26,7 @@ import { SystemUpdateDialog } from '@/components/system-update-dialog';
 import { useI18n } from '@/i18n/I18nProvider';
 import type { MessageKey } from '@/i18n/messages';
 import { RouteProgress } from '@/components/route-progress';
+import { isCloudflareRuntime } from '@/services/runtime';
 import { cn } from '@/lib/utils';
 
 interface HeaderProps {
@@ -37,16 +38,25 @@ interface HeaderProps {
   subscriptionActions?: ReactNode;
 }
 
-type NavIconKey = "dashboard" | "subscriptions" | "calendar" | "statistics" | "settings" | "carpool";
+type NavIconKey = "dashboard" | "subscriptions" | "calendar" | "statistics" | "settings" | "carpool" | "aiCenter";
+
+type HeaderNavItem = {
+  path: string;
+  labelKey?: MessageKey;
+  label?: string;
+  icon: NavIconKey;
+  cloudflareOnly?: boolean;
+};
 
 /** 导航项配置：路径 / 文案 / 图标 key。label 为二次开发栏目提供不入 i18n catalog 的字面文案。 */
-const navItems: Array<{ path: string; labelKey?: MessageKey; label?: string; icon: NavIconKey }> = [
+const navItems: HeaderNavItem[] = [
   { path: '/', labelKey: 'nav.dashboard', icon: "dashboard" },
   { path: '/subscriptions', labelKey: 'nav.subscriptions', icon: "subscriptions" },
   { path: '/calendar', labelKey: 'nav.calendar', icon: "calendar" },
   { path: '/statistics', labelKey: 'nav.statistics', icon: "statistics" },
   { path: '/settings', labelKey: 'nav.settings', icon: "settings" },
   { path: '/carpool', label: '拼车', icon: "carpool" },
+  { path: '/ai-center', label: 'AI 中心', icon: "aiCenter", cloudflareOnly: true },
 ];
 
 function renderNavIcon(icon: NavIconKey, className: string) {
@@ -63,6 +73,8 @@ function renderNavIcon(icon: NavIconKey, className: string) {
       return <Settings className={className} />;
     case "carpool":
       return <CarFront className={className} />;
+    case "aiCenter":
+      return <Bot className={className} />;
   }
 }
 
@@ -73,6 +85,8 @@ export function Header({ onAddSubscription, availableTags, subscriptionActions }
   const { t } = useI18n();
   // 二次开发栏目用字面 label，不进 i18n catalog；上游项仍走 t(labelKey)。
   const navLabel = (navItem: { labelKey?: MessageKey; label?: string }) => navItem.label ?? (navItem.labelKey ? t(navItem.labelKey) : "");
+  // AI 中心仅在 Cloudflare Worker 运行面提供后端能力，非 Cloudflare 运行面隐藏导航入口。
+  const visibleNavItems = navItems.filter((item) => !item.cloudflareOnly || isCloudflareRuntime);
   const { data: sessionData } = authClient.useSession();
   const [systemDialogOpen, setSystemDialogOpen] = useState(false);
   const isAuthenticated = Boolean(sessionData?.user);
@@ -100,8 +114,8 @@ export function Header({ onAddSubscription, availableTags, subscriptionActions }
     <header className={headerLayout.shell} data-testid="app-header">
       <RouteProgress />
       <div className={headerLayout.inner} data-testid="app-header-inner">
-        <div className={headerLayout.primaryCluster}>
-          <div className={headerLayout.brandCluster}>
+        <div className={cn(headerLayout.primaryCluster, "flex-1")}>
+          <div className={cn(headerLayout.brandCluster, "lg:shrink-0")}>
             <RenewletBrandMark size="sm" href="/" data-testid="app-header-brand-mark" />
             <div className={headerLayout.brandTextGroup}>
               <Link
@@ -123,14 +137,17 @@ export function Header({ onAddSubscription, availableTags, subscriptionActions }
             </div>
           </div>
 
-          <nav className={headerLayout.desktopNav} data-testid="app-header-desktop-nav">
-            {navItems.map((item) => (
+          <nav
+            className={cn(headerLayout.desktopNav, "overflow-x-auto scrollbar-none [&::-webkit-scrollbar]:hidden")}
+            data-testid="app-header-desktop-nav"
+          >
+            {visibleNavItems.map((item) => (
               <NavLink
                 key={item.path}
                 href={item.path}
                 end={item.path === "/"}
                 title={navLabel(item)}
-                className={({ isActive }) => getHeaderDesktopNavLinkClass(isActive)}
+                className={({ isActive }) => cn(getHeaderDesktopNavLinkClass(isActive), "shrink-0")}
               >
                 {renderNavIcon(item.icon, headerLayout.desktopNavIcon)}
                 <span className={headerLayout.desktopNavLabel}>{navLabel(item)}</span>
@@ -172,16 +189,20 @@ export function Header({ onAddSubscription, availableTags, subscriptionActions }
       </div>
 
       {/* 移动端导航 */}
-      <nav className={headerLayout.mobileNav} data-testid="app-header-mobile-nav">
-        {navItems.map((item) => (
+      <nav
+        className={cn(headerLayout.mobileNav, "overflow-x-auto scrollbar-none [&::-webkit-scrollbar]:hidden")}
+        data-testid="app-header-mobile-nav"
+      >
+        {visibleNavItems.map((item) => (
           <NavLink
             key={item.path}
             href={item.path}
             end={item.path === "/"}
-            className={({ isActive }) => getHeaderMobileNavLinkClass(isActive)}
+            title={navLabel(item)}
+            className={({ isActive }) => cn(getHeaderMobileNavLinkClass(isActive), "min-w-12 shrink-0 px-1.5 whitespace-nowrap")}
           >
             {renderNavIcon(item.icon, headerLayout.mobileNavIcon)}
-            {navLabel(item)}
+            <span>{navLabel(item)}</span>
           </NavLink>
         ))}
       </nav>
