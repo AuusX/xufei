@@ -106,49 +106,59 @@ workflow 会把结果 push 到该审查分支。核对差异、补丁、配置�
 - 只有**两处**核心注册需要动，且做成补丁：
   - `apps/web/src/App.tsx`：加一条 `<Route>`。
   - `apps/web/src/components/header.tsx`：加一个导航项。
-- 生成补丁：`git diff -- apps/web/src/App.tsx apps/web/src/components/header.tsx > patches/0001-register-carpool-nav.patch`
+- **保留客户端包体预算不放宽**：新增导航项不能破坏上游 `apps/web/scripts/check-client-bundle-budget.mjs` 压缩预算；本仓库通过 `patches/0004-client-lazy-loading.patch` 将 `SystemUpdateDialog` 与 `AddToCalendarDialog` 两个弹窗正文拆分为按需加载（配套新增 2 份 loader 单测及适配 4 份既有单测）来维持预算余量。
+- 生成补丁时须显式指定锁定上游基线 `"${UPSTREAM_COMMIT}"`（且全部目标文件含新增文件已跟踪或先 `git add -N`），切勿直接运行无基线 `git diff` 覆盖补丁：
+  `git diff "${UPSTREAM_COMMIT}" -- apps/web/src/App.tsx apps/web/src/components/header.tsx > patches/0001-register-carpool-nav.patch`（完整 4 份补丁的生成命令见 `patches/README.md`）。
 
 ---
 
 ## 7. 本仓库的自定义功能：拼车
 
-拼车 = 系统自带**家庭共享（cost-sharing）**的增强视图。二者**共用同一份订阅事实**（订阅上的 `cost_sharing_json`：成员与付款金额，并发写入走乐观锁与原子派生状态同步），因此双向同步；拼车独有的成员扩展信息、订阅元信息、计划分组、专属 webhook 通知、发送日志与定时提醒调度进度存在 **7 张自定义表**中（由 `apps/worker/src/custom/carpool/schema.ts` 懒建/幂等补列并维护 4 个索引）：
+拼车 = 系统自带**家庭共享（cost-sharing）**的增强视图。二者**共用同一份订阅事实**（订阅上的 `cost_sharing_json`：成员与付款金额，并发写入走乐观锁与原子派生状态同步），因此双向同步；拼车独有数据存在 **7 张自定义表**中——其中**旧库已有 6 张拼车表**，本次升级新增**第 7 张**定时提醒调度进度表 `carpool_reminder_progress`（并对旧表 `carpool_notification_log` 幂等补 `kind` 列，共维护 4 个索引，均由 `apps/worker/src/custom/carpool/schema.ts` 懒建/幂等补列）：
 
-| 自定义表 | 用途 |
-|---|---|
-| `carpool_member_meta` | 车友上车/到期日、状态、计费周期、自定义天数、自动算到期、提醒天数、微信/邮箱、人民币金额、`reminded_for` 去重标记 |
-| `carpool_subscription_meta` | 拼车订阅扩展信息（账号、卡尾号 `card_last4`） |
-| `carpool_plan` | 拼车计划（分组） |
-| `carpool_plan_subscription` | 拼车计划与订阅的多对一关联 |
-| `carpool_notification` | 拼车专属 webhook 配置（独立于系统订阅通知） |
-| `carpool_notification_log` | 拼车通知日志（`kind` 区分 `reminder` 与 `test`，测试日志不污染定时冷却） |
-| `carpool_reminder_progress` | 拼车定时提醒持久化进度、15 分钟并发租约、分页游标、轮转时间戳与 30 分钟失败冷却 |
+| 自定义表 | 来源 | 用途 |
+|---|---|---|
+| `carpool_member_meta` | 旧库已有（6 表之一） | 车友上车/到期日、状态、计费周期、自定义天数、自动算到期、提醒天数、微信/邮箱、人民币实付 `amount_cny`、`reminded_for` 去重标记 |
+| `carpool_subscription_meta` | 旧库已有（6 表之一） | 拼车订阅扩展信息（账号、卡尾号 `card_last4`） |
+| `carpool_plan` | 旧库已有（6 表之一） | 拼车计划（分组） |
+| `carpool_plan_subscription` | 旧库已有（6 表之一） | 拼车计划与订阅的多对一关联 |
+| `carpool_notification` | 旧库已有（6 表之一） | 拼车专属 webhook 配置（独立于系统订阅通知） |
+| `carpool_notification_log` | 旧库已有（6 表之一；升级补 `kind` 列） | 拼车通知日志（`kind` 区分 `reminder` 与 `test`，测试日志不污染定时冷却） |
+| `carpool_reminder_progress` | **升级新增（第 7 张）** | 拼车定时提醒持久化进度、15 分钟并发租约、分页游标、轮转时间戳与 30 分钟失败冷却 |
 
 代码与补丁映射：
 
 | 部件 | 位置 |
 |---|---|
 | 拼车 API（`/api/custom/carpool/*`） | `apps/worker/src/custom/carpool/routes.ts`（读写与原子写入见 `store.ts`、`subscription-write.ts`、`notification-store.ts`） |
-| 7 张自定义表与懒迁移 | `apps/worker/src/custom/carpool/schema.ts`（含 Cron 低开销 `sqlite_master` 探测与旧 6 表库增量补齐） |
+| 自定义表与懒迁移 | `apps/worker/src/custom/carpool/schema.ts`（含 Cron 低开销 `sqlite_master` 探测，以及旧库 6 表升级补齐第 7 张 `carpool_reminder_progress`、`kind` 列与索引） |
 | 拼车定时提醒与预算调度 | `apps/worker/src/custom/carpool/reminders.ts`、`apps/worker/src/custom/carpool/reminder-progress.ts` |
 | Worker 路由 + Cron 接入补丁 | `patches/0002-mount-carpool-routes.patch`（同时改动 `apps/worker/src/index.ts` 与 `apps/worker/src/cron.ts`） |
 | 前端栏目 | `apps/web/src/custom/carpool/` |
 | 路由/导航注册补丁 | `patches/0001-register-carpool-nav.patch`（`App.tsx`、`header.tsx`） |
-| UI / i18n 守卫排除补丁 | `patches/0003-exempt-custom-dir-from-product-ui-guards.patch` |
+| UI / i18n 守卫排除补丁 | `patches/0003-exempt-custom-dir-from-product-ui-guards.patch`（`check-form-field-layout.mjs`、`check-i18n-catalogs.mjs`） |
+| 客户端预算与弹窗按需加载补丁 | `patches/0004-client-lazy-loading.patch`（保留客户端包体预算，按需加载 `SystemUpdateDialog` 与 `AddToCalendarDialog` 两个弹窗正文；含 4 个新增正文/loader 单测文件与 4 份既有单测适配，共 10 个文件） |
 
 数据流：
 
 ```
 家庭共享 UI ─┐                                   ┌─ 拼车 UI
             ├─►  subscriptions.cost_sharing_json ◄┤   （写这里 = 两边同步）
-成员/金额 ───┘                                   └─ 扩展/计划/通知/进度 ─► 7 张 carpool_* 自定义表
+成员/金额 ───┘                                   └─ 扩展/计划/通知/进度 ─► 6 张旧拼车表 + 第 7 张调度进度表
 ```
+
+### 拼车金额、提醒与通知行为说明
+
+- **自定义分摊实付优先**：自定义分摊（`custom`）模式下，成员已存的人民币实付（`carpool_member_meta.amount_cny`，含 `0`）优先按月均额用于拼车应收与统计；家庭共享侧仅修改 `cost_sharing_json` 中的外币金额时**不会**清除该实付，如需变更或清除人民币实付须在拼车页编辑该成员金额。
+- **均摊忽略历史实付**：均摊（`equal`）模式下，应收与统计统一按订阅币种与月均平分额计算，忽略历史已存人民币实付（库中 `amount_cny` 原值保留，切回自定义时可找回）。
+- **关闭拼车联动关闭家庭收款提醒**：在拼车页关闭订阅拼车并保存时，会保留车友信息、不再计入应收与「进行中的拼车」，同时关闭该订阅已开启的家庭收款提醒（保留提前天数）；后续重新开启拼车**不会**自动恢复家庭收款提醒，需前往订阅页手动打开。
+- **外发 Webhook 响应丢失重试**：定时提醒在收到对端 HTTP 2xx 响应后才提交 `reminded_for`、日志与游标；若对端已收到请求但响应超时或网络中断丢失，Worker 会记失败并进入 30 分钟冷却，窗口内冷却结束后的重试**可能重复发送**。
 
 ### 拼车 Cron 调度契约
 
 - **统一预算与资源日志**：`apps/worker/src/cron.ts` 的 `runCronTick` 在共享同一 `CronBudget`（单 tick 上限 50 SQL / 50 外发请求）下执行上游任务与拼车提醒，并在每次 tick 结束时统一输出全 tick 资源日志 `cron_tick_resources`（同时保留上游 `cron_resources`）。
 - **奇偶分钟防饥饿**：偶数分钟上游优先、奇数分钟拼车优先；任一侧故障相互隔离。
-- **维护模式与未启用库**：`RENEWLET_MAINTENANCE_MODE === "true"` 时不调度、不外发、不写 D1；全新库未建拼车表时仅做 1 次 `sqlite_master` 探测即返回 `uninitialized`（不写 DDL）；旧版 6 表库首次 Cron 触发时按预算自动补齐 `carpool_reminder_progress`、`carpool_notification_log.kind` 与索引。
+- **维护模式与未启用库**：`RENEWLET_MAINTENANCE_MODE === "true"` 时不调度、不外发、不写 D1；全新库未建拼车表时仅做 1 次 `sqlite_master` 探测即返回 `uninitialized`（不写 DDL）；旧库已有 6 张拼车表升级后首次 Cron 触发时按预算自动补齐第 7 张 `carpool_reminder_progress`、`carpool_notification_log.kind` 与索引。
 - **窗口、批量、幂等与清理**：仅在用户本地 `09:00–09:59` 窗口提醒，按最久未服务公平轮转，单 tick 至多处理 1 位用户 1 批（≤ 20 人），发前硬性预留提交 SQL 与外发额度；发送成功后同一 D1 原子批次提交租约守卫、乐观并发 `reminded_for`、日志与游标，失败仅写 `kind='reminder'` 失败日志并进入 30 分钟冷却（保留窗口内游标）；剩余预算充足时限量回收孤儿行（每表每 tick ≤ 50 行）。
 
 ---
@@ -157,14 +167,18 @@ workflow 会把结果 push 到该审查分支。核对差异、补丁、配置�
 
 ### 合并前本地验收（离线，不触碰远端 D1 / 不发真实通知）
 
-- 守卫检查：`pnpm check:file-lines`（手写文件 ≤ 800 行）、`pnpm check:route-parity`、`pnpm check:deploy`（含离线同步回放 `scripts/sync-renewlet-upstream-replay.test.mjs`）。
-- Cloudflare 类型与 Worker 真实单测：`pnpm check:cloudflare`（已包含 `@renewlet/cloudflare` 非性能单测，覆盖普通订阅与续订、0040→0048 本地合成迁移演练 `upgrade-migration.test.ts`、拼车路由/并发写入/定时提醒与全 tick 资源计数 `reminders*.test.ts`）。
-- 本地隔离 E2E（如需跑浏览器验收）：仅使用 `e2e/cloudflare-check/playwright.carpool.config.ts` 指向本地回环 HTTP 站点，严禁指向生产或远端 Cloudflare 站点。
+- **守卫检查**：`pnpm check:file-lines`（手写文件 ≤ 800 行）、`pnpm check:route-parity`、`pnpm check:deploy`（含离线同步回放 `scripts/sync-renewlet-upstream-replay.test.mjs`）。
+- **Cloudflare 类型与 Worker 真实单测**：`pnpm check:cloudflare`（已包含 `@renewlet/cloudflare` 非性能单测，覆盖普通订阅与续订、0040→0048 本地合成迁移演练 `upgrade-migration.test.ts`、拼车路由/并发写入/定时提醒与全 tick 资源计数 `reminders*.test.ts`）。
+- **Web 与共享包单测**：`pnpm --filter @renewlet/shared test:run`、`pnpm --filter @renewlet/client test:run`（含拼车前端单测与 2 个按需加载弹窗 loader 单测）。
+- **Cloudflare 离线构建与预算校验（不部署）**：`pnpm build:cloudflare`（执行前端构建、CSP 与 `check-client-bundle-budget.mjs` 压缩预算校验，并对 Worker 运行 `wrangler deploy --dry-run`，不会部署到远端）。
+- **本地隔离独立 Playwright E2E（如需跑浏览器验收）**：仅使用 `e2e/cloudflare-check/playwright.carpool.config.ts` 指向本地回环 HTTP 站点，严禁指向生产或远端 Cloudflare 站点：
+  - 用例发现（零凭据依赖）：`pnpm exec playwright test -c e2e/cloudflare-check/playwright.carpool.config.ts --list`
+  - 本地隔离执行：`RENEWLET_E2E_BASE_URL=http://127.0.0.1:8787 RENEWLET_E2E_EMAIL=<local-test-email> RENEWLET_E2E_PASSWORD=<local-test-password> pnpm exec playwright test -c e2e/cloudflare-check/playwright.carpool.config.ts`（可选 `RENEWLET_E2E_WRITE_SCOPE=readonly` 跳过合成写删用例）。
 
 ### 备份、升级与回退红线
 
-- **普通应用导出 / 云备份不含 7 张拼车自定义表**：Renewlet 的浏览器导入/导出与 WebDAV/S3 云备份（`renewlet-export` v1）仅导出上游表数据（`subscriptions` 及其基础 `cost_sharing_json`、`settings`、`customConfig`、`exchangeRateSnapshots`、私有图标资产），**不包含**任何 `carpool_*` 自定义表（上车/到期日、提醒天数、微信/邮箱、账号/卡尾号、拼车计划、拼车 webhook、通知日志与提醒进度）。
-- **升级前必须先做完整 D1 SQL 导出**：任何远端升级或排他迁移前，先按 `docs/cloudflare-workers-deploy.zh-CN.md` 执行 `wrangler d1 export` 导出完整 D1（同时涵盖上游表与全部 7 张 `carpool_*` 表），并妥善保存部署编排器记录的 D1 Time Travel `bookmark` 与旧 Worker `version-id`。
+- **普通应用导出 / 云备份不含拼车自定义表**：Renewlet 的浏览器导入/导出与 WebDAV/S3 云备份（`renewlet-export` v1）仅导出上游表数据（`subscriptions` 及其基础 `cost_sharing_json`、`settings`、`customConfig`、`exchangeRateSnapshots`、私有图标资产），**不包含**任何 `carpool_*` 自定义表（旧库已有的 6 张拼车表及升级后新增的第 7 张 `carpool_reminder_progress`）。
+- **升级前必须先做完整 D1 SQL 导出**：任何远端升级或排他迁移前，先按 `docs/cloudflare-workers-deploy.zh-CN.md` 执行 `wrangler d1 export` 导出完整 D1（涵盖上游表与当前库中已有的全部 `carpool_*` 表——旧库为 6 张，升级后由懒迁移/Cron 补齐第 7 张 `carpool_reminder_progress`），并妥善保存部署编排器记录的 D1 Time Travel `bookmark` 与旧 Worker `version-id`。
 - **排他迁移后禁止单独回退 Worker**：包含 `_exclusive_` 排他迁移（如 0041/0044/0045/0046）或派生状态回填（v5）的升级落库后，**严禁**在 Cloudflare 控制台或 CLI 中单独回滚 Worker 版本而不恢复 D1；如需回退，必须先审查 checkpoint 之后的所有写入，再使用统一的 `pnpm cloudflare:deploy:recover`（先切维护模式并排空后台任务，D1 restore 成功后才回滚 Worker 与触发器；或用升级前完整 SQL 导出重建替代 D1 后按同一维护优先流程切换）。
 
 ---
