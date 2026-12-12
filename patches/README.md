@@ -13,8 +13,8 @@
 
 | 补丁文件 | 涉及核心文件 | 作用 |
 |---|---|---|
-| `0001-register-carpool-nav.patch` | `apps/web/src/App.tsx`、`apps/web/src/components/header.tsx` | 注册 `/carpool` 懒加载路由与导航栏入口 |
-| `0002-mount-carpool-routes.patch` | `apps/worker/src/cron.ts`、`apps/worker/src/index.ts` | 在 `index.ts` 挂载 `/api/custom/carpool/*`、纳入同源 CSRF 校验并从 `workerProductRouteManifest` 排除；在 `cron.ts` 的 `runCronTick` 共享同一 `CronBudget` 接入拼车定时提醒、奇偶分钟轮转、限量孤儿行清理与全 tick `cron_tick_resources` 统计 |
+| `0001-register-carpool-nav.patch` | `apps/web/src/App.tsx`、`apps/web/src/components/header.tsx`、`apps/web/src/pages/subscriptions.tsx`（共 3 个文件） | 注册 `/carpool` 与 Cloudflare 专用 `/ai-center` 懒加载路由及导航栏入口（非 Cloudflare 运行面隐藏 AI 中心入口），并在 `subscriptions.tsx` 消费 `?aiSubscriptionId=` 深链参数打开原订阅详情弹窗 |
+| `0002-mount-carpool-routes.patch` | `apps/worker/src/cron.ts`、`apps/worker/src/index.ts` | 在 `index.ts` 挂载 `/api/custom/carpool/*` 与 `/api/custom/ai-center/state`（`GET`/`PUT`）、纳入同源 CSRF 校验并从 `workerProductRouteManifest` 排除；在 `cron.ts` 的 `runCronTick` 共享同一 `CronBudget` 接入拼车定时提醒、奇偶分钟轮转、限量孤儿行清理与全 tick `cron_tick_resources` 统计 |
 | `0003-exempt-custom-dir-from-product-ui-guards.patch` | `apps/web/scripts/check-form-field-layout.mjs`、`scripts/check-i18n-catalogs.mjs` | 将 `apps/web/src/custom/` 豁免于产品表单布局与 Lingui catalog 守卫 |
 | `0004-client-lazy-loading.patch` | 弹窗外壳 2 个：`apps/web/src/components/add-to-calendar-dialog.tsx`、`apps/web/src/components/system-update-dialog.tsx`；<br>新增按需正文 2 个：`apps/web/src/components/add-to-calendar-dialog-content.tsx`、`apps/web/src/components/system-update-dialog-content.tsx`；<br>新增 loader 单测 2 个：`apps/web/src/components/add-to-calendar-dialog-loader.test.tsx`、`apps/web/src/components/system-update-dialog-loader.test.tsx`；<br>既有单测适配 4 个：`apps/web/src/components/add-to-calendar-dialog.test.tsx`、`apps/web/src/components/system-update-dialog.test.tsx`、`apps/web/src/components/header.test.tsx`、`apps/web/src/components/subscription-calendar-dialog-accessibility.test.tsx`（共 10 个文件） | 保留上游 `apps/web/scripts/check-client-bundle-budget.mjs` 压缩预算不放宽，将「系统更新」与「添加到日历」两个弹窗正文拆分按需加载（壳层、焦点与骨架屏同步渲染），并配套新增 2 份 loader 单测及适配 4 份既有单测 |
 | `0005-expired-subscription-colors.patch` | `apps/web/src/components/subscription-status-badge.tsx`、`apps/web/src/components/subscription-card.tsx`、`apps/web/src/components/subscription-card.test.tsx`（共 3 个文件） | 仅对已过期（`expired`）订阅恢复红色状态标签、相对日期提示与卡片边框（保持暂停/取消灰色、临期黄色及选中卡面高优先级不变），并更新对应单测断言 |
@@ -53,13 +53,14 @@ git add -N -- \
   apps/web/src/components/system-update-dialog-loader.test.tsx
 
 # 3. 基于显式上游基线，按各自完整目标文件集重新生成（如需严格按已提交 HEAD 生成，可将 "${UPSTREAM_COMMIT}" -- 改为 "${UPSTREAM_COMMIT}" HEAD --）
-# 0001：前端路由与导航注册
+# 0001：前端路由、导航与 AI 中心订阅详情深链注册（务必包含 subscriptions.tsx）
 git diff "${UPSTREAM_COMMIT}" -- \
   apps/web/src/App.tsx \
   apps/web/src/components/header.tsx \
+  apps/web/src/pages/subscriptions.tsx \
   > patches/0001-register-carpool-nav.patch
 
-# 0002：Worker 路由挂载与 Cron 预算接入（务必同时包含 cron.ts 与 index.ts）
+# 0002：Worker 拼车/AI 中心路由挂载与 Cron 预算接入（务必同时包含 cron.ts 与 index.ts）
 git diff "${UPSTREAM_COMMIT}" -- \
   apps/worker/src/cron.ts \
   apps/worker/src/index.ts \
@@ -116,4 +117,4 @@ for p in patches/*.patch; do git apply --3way "$p"; done   # 按序定位冲突�
 git diff "${UPSTREAM_COMMIT}" -- apps/worker/src/cron.ts apps/worker/src/index.ts > patches/0002-mount-carpool-routes.patch
 ```
 
-更新补丁后，合并到 `main` 前务必完成本地验收（`pnpm check:file-lines`、`pnpm check:route-parity`、`pnpm check:deploy`、`pnpm check:cloudflare`、`pnpm --filter @renewlet/shared test:run`、`pnpm --filter @renewlet/client test:run`、`pnpm build:cloudflare` 及按需的独立本地 Playwright 回归，详见 `docs/CUSTOMIZATION.md` 第 8 节）；若目标上游包含 `_exclusive_` 排他迁移，请先阅读第 8 节的完整 D1 SQL 导出与禁止单独回退 Worker 要求。
+更新补丁后，合并到 `main` 前务必完成本地验收（`pnpm check:file-lines`、`pnpm check:route-parity`、`pnpm check:deploy`、`pnpm check:cloudflare`、`pnpm --filter @renewlet/shared test:run`、`pnpm --filter @renewlet/client test:run`、`pnpm build:cloudflare`、`pnpm typecheck:e2e` 及按需的独立本地 Playwright 回归 `playwright.carpool.config.ts` / `playwright.ai-center.config.ts`，详见 `docs/CUSTOMIZATION.md` 第 8 节）；若目标上游包含 `_exclusive_` 排他迁移，请先阅读第 8 节的完整 D1 SQL 导出与禁止单独回退 Worker 要求。
