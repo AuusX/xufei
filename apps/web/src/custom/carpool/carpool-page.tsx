@@ -11,9 +11,10 @@
  *
  * 编辑弹窗的草稿结构与保存前校验在 carpool-draft.ts，表单渲染在 carpool-editor.tsx。
  */
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useInRouterContext, useLocation, useNavigate } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bell, Bot, CarFront, ChevronLeft, CreditCard, Loader2, Mail, MessageCircle, Plus, Trash2 } from "lucide-react";
+import { Bell, CarFront, ChevronLeft, Loader2, Plus, Trash2 } from "lucide-react";
 import { Header } from "@/components/header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -24,15 +25,21 @@ import { toast } from "@/components/ui/sonner";
 import { invalidateSubscriptionCollections, subscriptionQueryKeys } from "@/hooks/subscription-query-cache";
 import { useExchangeRates } from "@/hooks/use-exchange-rates";
 import { NotificationDialog } from "@/custom/carpool/notification-dialog";
-import { CopyButton } from "@/custom/carpool/copy-button";
+import { CarCard } from "@/custom/carpool/carpool-card";
 import { CarpoolEditor } from "@/custom/carpool/carpool-editor";
 import {
   computeReceivableTotalCny,
-  computeSubscriptionYourShare,
   round2,
   tryConvertCurrency,
   type CarpoolCurrencyRates,
 } from "@/custom/carpool/carpool-amounts";
+import {
+  CarpoolDeepLinkNotice,
+  isCarpoolPlanNotFoundError,
+  parseCarpoolDeepLink,
+  stripCarpoolDeepLinkSearch,
+  type CarpoolDeepLinkRequest,
+} from "@/custom/carpool/carpool-deep-link";
 import {
   applyRenewedMemberToDraft,
   buildMembersPayload,
@@ -52,8 +59,6 @@ import {
   removeSubscriptionFromPlan,
   renewCarpoolMember,
   saveCarpoolMembers,
-  type CarpoolMember,
-  type CarpoolMemberStatus,
   type CarpoolPlanStats,
   type CarpoolSubscription,
 } from "@/custom/carpool/api";
@@ -64,8 +69,6 @@ const ACTIVE_SUBS_KEY = ["carpool", "active-subscriptions"] as const;
 const planKey = (planId: string) => ["carpool", "plan", planId] as const;
 const CNY = "CNY";
 const DEFAULT_CONFLICT_MESSAGE = "该订阅已被其他页面或操作更新，请先加载最新数据后再保存";
-
-const STATUS_LABEL: Record<CarpoolMemberStatus, string> = { active: "使用中", paused: "暂停", expired: "已过期" };
 
 interface EditingSession {
   subscriptionId: string;
@@ -80,44 +83,109 @@ function formatCny(amount: number): string {
   return `¥${amount.toFixed(2)}`;
 }
 
-function daysUntil(dateStr: string | null): number | null {
-  if (!dateStr) return null;
-  const target = new Date(`${dateStr}T00:00:00`);
-  if (Number.isNaN(target.getTime())) return null;
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  return Math.round((target.getTime() - today.getTime()) / 86_400_000);
-}
-
-function expiryBadge(member: CarpoolMember): { text: string; className: string } | null {
-  const expiry = member.effectiveExpiry;
-  if (!expiry) return null;
-  const days = daysUntil(expiry);
-  if (days === null) return null;
-  if (days < 0) return { text: "已过期", className: "bg-destructive/10 text-destructive" };
-  const withinReminder = member.reminderDays >= 0 && days <= member.reminderDays;
-  if (withinReminder) return { text: `${days}天后到期`, className: "bg-amber-500/15 text-amber-600 dark:text-amber-400" };
-  return { text: `到期 ${expiry}`, className: "text-muted-foreground" };
-}
-
-function memberPayText(member: CarpoolMember, sub: Pick<CarpoolSubscription, "currency" | "splitMode">): string {
-  if (sub.splitMode === "custom") {
-    if (member.monthlyAmountCny != null) return `${formatCny(member.monthlyAmountCny)}/月`;
-    return `${formatMoney(member.amount, member.currency ?? sub.currency)}/月`;
-  }
-  return `${formatMoney(member.amount, sub.currency)}/月`;
-}
-
 export default function CarpoolPage() {
+  const inRouter = useInRouterContext();
+  return inRouter ? <RoutedCarpoolPage /> : <CarpoolPageContent />;
+}
+
+function RoutedCarpoolPage() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const clearDeepLinkSearch = useCallback(() => {
+    const nextSearch = stripCarpoolDeepLinkSearch(location.search);
+    if (nextSearch === location.search) return;
+    navigate(
+      { pathname: location.pathname, search: nextSearch, hash: location.hash },
+      { replace: true, state: location.state as unknown },
+    );
+  }, [location.hash, location.pathname, location.search, location.state, navigate]);
+  return (
+    <CarpoolPageContent
+      locationKey={location.key}
+      locationSearch={location.search}
+      onClearDeepLinkSearch={clearDeepLinkSearch}
+    />
+  );
+}
+
+function CarpoolPageContent({
+  locationKey,
+  locationSearch,
+  onClearDeepLinkSearch,
+}: {
+  locationKey?: string;
+  locationSearch?: string;
+  onClearDeepLinkSearch?: () => void;
+}) {
   const [openPlanId, setOpenPlanId] = useState<string | null>(null);
+  const [activeDeepLink, setActiveDeepLink] = useState<CarpoolDeepLinkRequest | null>(null);
+  const [listNotice, setListNotice] = useState<string | null>(null);
+  const hasActiveEditorRef = useRef(false);
+  const consumedSearchKeyRef = useRef<string | null>(null);
+
+  const handleEditingChange = useCallback((editing: boolean) => {
+    hasActiveEditorRef.current = editing;
+  }, []);
+
+  useEffect(() => {
+    const parsed = parseCarpoolDeepLink(locationSearch ?? "");
+    if (parsed.kind === "none") {
+      consumedSearchKeyRef.current = null;
+      return;
+    }
+    const consumeKey = `${locationKey ?? ""}:${locationSearch ?? ""}`;
+    if (consumedSearchKeyRef.current === consumeKey) return;
+    consumedSearchKeyRef.current = consumeKey;
+    onClearDeepLinkSearch?.();
+
+    if (hasActiveEditorRef.current) {
+      toast.error("当前有未保存的拼车编辑，已保留草稿，请先保存或取消后再切换目标");
+      return;
+    }
+    if (parsed.kind === "invalid") {
+      setOpenPlanId(null);
+      setActiveDeepLink(null);
+      setListNotice(parsed.reason === "missing_plan" ? "拼车跳转缺少计划标识，已返回计划列表。" : "拼车跳转的计划参数无效，已返回计划列表。");
+      return;
+    }
+    setListNotice(null);
+    setOpenPlanId(parsed.planId);
+    setActiveDeepLink({
+      token: consumeKey,
+      planId: parsed.planId,
+      subscriptionId: parsed.subscriptionId,
+      invalidSubscriptionParam: parsed.invalidSubscriptionParam,
+    });
+  }, [locationKey, locationSearch, onClearDeepLinkSearch]);
+
+  const handleOpenPlan = (planId: string) => {
+    setListNotice(null);
+    setActiveDeepLink(null);
+    setOpenPlanId(planId);
+  };
+  const handleBackToList = () => {
+    setActiveDeepLink(null);
+    setOpenPlanId(null);
+  };
+
   return (
     <>
       <Header />
       <main className="app-main mx-auto max-w-5xl px-4 pb-16">
         {openPlanId ? (
-          <PlanDetailView planId={openPlanId} onBack={() => setOpenPlanId(null)} />
+          <PlanDetailView
+            key={openPlanId}
+            planId={openPlanId}
+            deepLink={activeDeepLink}
+            onBack={handleBackToList}
+            onEditingChange={handleEditingChange}
+          />
         ) : (
-          <PlanListView onOpenPlan={setOpenPlanId} />
+          <PlanListView
+            onOpenPlan={handleOpenPlan}
+            notice={listNotice}
+            onDismissNotice={() => setListNotice(null)}
+          />
         )}
       </main>
     </>
@@ -183,7 +251,15 @@ function StatRow({ stats }: { stats: CarpoolPlanStats }) {
 
 // ---------------- 计划列表 ----------------
 
-function PlanListView({ onOpenPlan }: { onOpenPlan: (planId: string) => void }) {
+function PlanListView({
+  onOpenPlan,
+  notice,
+  onDismissNotice,
+}: {
+  onOpenPlan: (planId: string) => void;
+  notice?: string | null;
+  onDismissNotice?: () => void;
+}) {
   const queryClient = useQueryClient();
   const query = useQuery({ queryKey: PLANS_KEY, queryFn: fetchCarpoolPlans });
   const [creating, setCreating] = useState(false);
@@ -232,6 +308,10 @@ function PlanListView({ onOpenPlan }: { onOpenPlan: (planId: string) => void }) 
           )}
         </div>
       </div>
+
+      {notice ? (
+        <CarpoolDeepLinkNotice variant="warning" message={notice} onDismiss={onDismissNotice} />
+      ) : null}
 
       {creating && (
         <Card className="mb-4">
@@ -295,7 +375,17 @@ function PlanListView({ onOpenPlan }: { onOpenPlan: (planId: string) => void }) 
 
 // ---------------- 计划详情 ----------------
 
-function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void }) {
+function PlanDetailView({
+  planId,
+  deepLink,
+  onBack,
+  onEditingChange,
+}: {
+  planId: string;
+  deepLink: CarpoolDeepLinkRequest | null;
+  onBack: () => void;
+  onEditingChange: (editing: boolean) => void;
+}) {
   const queryClient = useQueryClient();
   const { rates, convert, error: ratesError } = useExchangeRates();
   const exchange: CarpoolCurrencyRates = { rates, convert };
@@ -308,6 +398,19 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
   const [draft, setDraft] = useState<Draft | null>(null);
   const [conflictMessage, setConflictMessage] = useState<string | null>(null);
   const [reloadingLatest, setReloadingLatest] = useState(false);
+  const [highlightedSubId, setHighlightedSubId] = useState<string | null>(null);
+  const [deepLinkBanner, setDeepLinkBanner] = useState<
+    | { kind: "located"; subscriptionId: string; name: string }
+    | { kind: "missing"; message: string }
+    | null
+  >(null);
+  const handledDeepLinkTokenRef = useRef<string | null>(null);
+  const cardElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  useEffect(() => {
+    onEditingChange(editingSession !== null);
+    return () => onEditingChange(false);
+  }, [editingSession, onEditingChange]);
 
   const invalidateCarpool = () => {
     void queryClient.invalidateQueries({ queryKey: PLAN_DETAILS_KEY });
@@ -460,8 +563,51 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
   };
 
   const plan = planQuery.data;
+  const planNotFound = !planQuery.isPending && (isCarpoolPlanNotFoundError(planQuery.error) || (!planQuery.isError && !plan));
   const planSubIds = new Set((plan?.subscriptions ?? []).map((s) => s.id));
   const available = (activeSubsQuery.data ?? []).filter((s) => !planSubIds.has(s.id));
+
+  useEffect(() => {
+    if (!deepLink || deepLink.planId !== planId || !plan) return;
+    if (handledDeepLinkTokenRef.current === deepLink.token) return;
+    handledDeepLinkTokenRef.current = deepLink.token;
+    if (deepLink.invalidSubscriptionParam) {
+      setHighlightedSubId(null);
+      setDeepLinkBanner({ kind: "missing", message: "拼车跳转的订阅参数无效，未能定位目标车辆。" });
+      return;
+    }
+    if (!deepLink.subscriptionId) {
+      setHighlightedSubId(null);
+      setDeepLinkBanner(null);
+      return;
+    }
+    const matched = plan.subscriptions.find((item) => item.id === deepLink.subscriptionId) ?? null;
+    if (!matched) {
+      setHighlightedSubId(null);
+      setDeepLinkBanner({ kind: "missing", message: "未在该计划中找到目标订阅，可能已移出本计划或已删除。" });
+      return;
+    }
+    setHighlightedSubId(matched.id);
+    setDeepLinkBanner({ kind: "located", subscriptionId: matched.id, name: matched.name });
+    cardElementsRef.current.get(matched.id)?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+    if (editingSubIdRef.current === null) {
+      editingSubIdRef.current = matched.id;
+      setEditingSession({ subscriptionId: matched.id, name: matched.name, currency: matched.currency });
+      setDraft(toDraft(matched, (amount, fromCurrency) => tryConvertCurrency(amount, fromCurrency, CNY, { rates, convert })));
+      setConflictMessage(null);
+    }
+  }, [convert, deepLink, plan, planId, rates]);
+
+  const openLocatedSubscription = () => {
+    if (!deepLinkBanner || deepLinkBanner.kind !== "located" || !plan) return;
+    const latest = plan.subscriptions.find((item) => item.id === deepLinkBanner.subscriptionId);
+    if (!latest) {
+      setHighlightedSubId(null);
+      setDeepLinkBanner({ kind: "missing", message: "目标订阅已从当前计划移除或已删除。" });
+      return;
+    }
+    startEditing(latest);
+  };
 
   return (
     <>
@@ -486,20 +632,44 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
         <div className="flex items-center justify-center py-16 text-muted-foreground">
           <Loader2 className="mr-2 h-5 w-5 animate-spin" /> 加载中…
         </div>
+      ) : planNotFound ? (
+        <div className="py-16 text-center" role="alert">
+          <p className="text-destructive">计划不存在或已被删除。</p>
+          <Button variant="outline" size="sm" className="mt-3" onClick={onBack}>返回计划列表</Button>
+        </div>
       ) : planQuery.isError ? (
         // 加载失败和「真的被删了」必须分开说：以前网络/登录出问题也显示「已被删除」，很吓人。
         <div className="py-16 text-center">
           <p className="text-destructive">加载失败：{planQuery.error instanceof Error ? planQuery.error.message : "请稍后重试"}</p>
-          <Button variant="outline" size="sm" className="mt-3" onClick={() => void planQuery.refetch()}>重试</Button>
+          <div className="mt-3 flex items-center justify-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => void planQuery.refetch()}>重试</Button>
+            <Button variant="ghost" size="sm" onClick={onBack}>返回计划列表</Button>
+          </div>
         </div>
-      ) : !plan ? (
-        <div className="py-16 text-center text-destructive">计划不存在或已被删除。</div>
-      ) : (
+      ) : !plan ? null : (
         <>
           <div className="mb-4 flex items-center gap-3">
             <CarFront className="h-6 w-6 text-primary" />
             <h1 className="text-2xl font-semibold tracking-tight">{plan.name}</h1>
           </div>
+
+          {deepLinkBanner?.kind === "missing" ? (
+            <CarpoolDeepLinkNotice
+              variant="warning"
+              message={deepLinkBanner.message}
+              actionLabel="返回计划列表"
+              onAction={onBack}
+              onDismiss={() => setDeepLinkBanner(null)}
+            />
+          ) : deepLinkBanner?.kind === "located" ? (
+            <CarpoolDeepLinkNotice
+              variant="info"
+              message={`已定位到目标车辆：${deepLinkBanner.name}`}
+              actionLabel="打开拼车管理"
+              onAction={openLocatedSubscription}
+              onDismiss={() => { setDeepLinkBanner(null); setHighlightedSubId(null); }}
+            />
+          ) : null}
 
           <div className="mb-6">
             <StatRowDisplay stats={plan.stats} exchange={exchange} ratesError={ratesError} />
@@ -538,6 +708,11 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
                   key={subscription.id}
                   subscription={subscription}
                   exchange={exchange}
+                  highlighted={highlightedSubId === subscription.id}
+                  cardRef={(node) => {
+                    if (node) cardElementsRef.current.set(subscription.id, node);
+                    else cardElementsRef.current.delete(subscription.id);
+                  }}
                   onManage={() => startEditing(subscription)}
                 />
               ))}
@@ -586,120 +761,5 @@ function PlanDetailView({ planId, onBack }: { planId: string; onBack: () => void
         </DialogContent>
       </Dialog>
     </>
-  );
-}
-
-/** 小轿车样式卡片：结构固定（车顶 + 车厢滚动 + 车底），整张卡片可点击进入管理。 */
-function CarCard({
-  subscription: sub,
-  exchange,
-  onManage,
-}: {
-  subscription: CarpoolSubscription;
-  exchange: CarpoolCurrencyRates;
-  onManage: () => void;
-}) {
-  const occupied = sub.enabled && sub.members.length > 0;
-  const yourShare = computeSubscriptionYourShare(sub, exchange);
-  return (
-    <div
-      role="button"
-      tabIndex={0}
-      onClick={onManage}
-      onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onManage(); } }}
-      className="flex h-full cursor-pointer flex-col overflow-hidden rounded-2xl border bg-card text-left shadow-sm transition hover:border-primary/60 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-    >
-      <div className="bg-linear-to-b from-primary/15 to-transparent px-4 pb-3 pt-4">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2">
-            <CarFront className="h-5 w-5 shrink-0 text-primary" />
-            <span className="truncate font-semibold">{sub.name}</span>
-          </div>
-          <span className={`shrink-0 rounded-full px-2 py-0.5 text-xs ${occupied ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground"}`}>
-            {occupied ? `拼车中·${sub.members.length}人` : "空车"}
-          </span>
-        </div>
-        {sub.account || sub.cardLast4 ? (
-          <div className="mt-2 space-y-1">
-            {sub.account ? (
-              <div className="flex items-center gap-1.5 text-xs">
-                <Bot className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                <span className="truncate font-mono" title={sub.account}>{sub.account}</span>
-                <CopyButton value={sub.account} />
-              </div>
-            ) : null}
-            {sub.cardLast4 ? (
-              <div className="flex items-center gap-1.5 text-xs">
-                <CreditCard className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                <span className="truncate font-mono">尾号 {sub.cardLast4}</span>
-                <CopyButton value={sub.cardLast4} />
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
-
-      <div className="max-h-52 flex-1 space-y-1.5 overflow-y-auto px-4 pb-2">
-        {sub.members.length > 0 ? (
-          sub.members.map((member) => {
-            const badge = expiryBadge(member);
-            // 已过期的人不再显示「使用中」——否则同一行会同时挂着「使用中」和「已过期」两个互相矛盾的标签。
-            const statusChip = member.status !== "active" ? STATUS_LABEL[member.status] : member.collectible ? STATUS_LABEL.active : null;
-            return (
-              <div key={member.id} className="border-t py-1.5 text-sm first:border-t-0">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <span className="truncate font-medium">{member.name}</span>
-                    {statusChip ? <span className="shrink-0 rounded bg-muted px-1 text-[11px] text-muted-foreground">{statusChip}</span> : null}
-                  </span>
-                  <span className="flex shrink-0 items-center gap-2 text-muted-foreground">
-                    <span>{memberPayText(member, sub)}</span>
-                    {badge ? <span className={`rounded px-1 text-[11px] ${badge.className}`}>{badge.text}</span> : null}
-                  </span>
-                </div>
-                {/* 固定两行：第一行微信、第二行邮箱，各占一行并截断超长内容，缺失时占位「—」，保证每张卡片等高。 */}
-                <div className="mt-0.5 space-y-0.5 text-[11px] text-muted-foreground">
-                  <div className="flex min-w-0 items-center gap-1">
-                    <MessageCircle className="h-3 w-3 shrink-0" />
-                    {member.wechat ? (
-                      <>
-                        <span className="truncate">{member.wechat}</span>
-                        <CopyButton value={member.wechat} />
-                      </>
-                    ) : (
-                      <span className="text-muted-foreground/50">—</span>
-                    )}
-                  </div>
-                  <div className="flex min-w-0 items-center gap-1">
-                    <Mail className="h-3 w-3 shrink-0" />
-                    {member.email ? (
-                      <>
-                        <span className="truncate">{member.email}</span>
-                        <CopyButton value={member.email} />
-                      </>
-                    ) : (
-                      <span className="text-muted-foreground/50">—</span>
-                    )}
-                  </div>
-                </div>
-              </div>
-            );
-          })
-        ) : (
-          <p className="py-2 text-sm text-muted-foreground">还没有车友，点击卡片添加</p>
-        )}
-      </div>
-
-      <div className="border-t px-4 py-2 text-xs text-muted-foreground">
-        总价 {formatMoney(sub.price, sub.currency)}/月 · 你承担{" "}
-        {yourShare.ok ? (
-          `${formatMoney(yourShare.amount, sub.currency)}/月`
-        ) : (
-          <span className="text-amber-600 dark:text-amber-400">
-            暂不可计算（缺 {yourShare.missingCurrencies.join("/")} 汇率）
-          </span>
-        )}
-      </div>
-    </div>
   );
 }

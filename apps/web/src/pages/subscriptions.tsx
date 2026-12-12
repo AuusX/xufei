@@ -12,7 +12,7 @@
  * - 页面保留视图模式和布局，不承载业务规则。
  */
 
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { Header } from '@/components/header';
@@ -45,6 +45,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import type { Subscription, SubscriptionCollectionItem, SubscriptionStatus } from '@/types/subscription';
 import { BILLING_CYCLES, CYCLE_LABELS, DEFAULT_NOTIFICATION_REMINDER_DAYS, DEFAULT_SETTINGS } from '@/types/subscription';
 import { Search, Plus, Download, Upload, Sparkles, Eye, X } from 'lucide-react';
+import { toast } from '@/components/ui/sonner';
+import { getDisplayErrorMessage } from '@/lib/display-error';
 import { cn } from '@/lib/utils';
 import {
   DropdownMenu,
@@ -87,6 +89,14 @@ const SubscriptionBulkVisibilityToolbar = lazy(() => import('@/components/subscr
 
 /** 空订阅数组：用于在数据未加载完成时提供稳定引用，避免 useMemo 依赖抖动。 */
 const EMPTY_SUBSCRIPTIONS: SubscriptionCollectionItem[] = [];
+const AI_SUBSCRIPTION_ID_PARAM = "aiSubscriptionId";
+
+function parseDeepLinkSubscriptionId(rawValue: string | null): string | null {
+  if (rawValue === null) return null;
+  const trimmed = rawValue.trim();
+  if (!trimmed || trimmed === "." || trimmed === ".." || /[/\\?#\s]/.test(trimmed)) return null;
+  return trimmed;
+}
 const SORT_OPTION_LABEL_KEYS: Record<SubscriptionSortOption, MessageKey> = {
   default: "subscriptions.sort.default",
   renewal_asc: "subscriptions.sort.renewalAsc",
@@ -266,9 +276,48 @@ const Subscriptions = () => {
     selectedDetailSubscription,
     selectedDetailCollectionItem,
     detailPending,
+    detailError,
     handleViewDetails,
     handleDetailDialogOpenChange,
   } = useSubscriptionDetailDialog(displaySourceSubscriptions);
+  const [pendingAiDeepLinkId, setPendingAiDeepLinkId] = useState<string | null>(null);
+  const consumedAiDeepLinkRef = useRef<string | null>(null);
+  const hasAiSubscriptionParam = searchParams.has(AI_SUBSCRIPTION_ID_PARAM);
+  const rawAiSubscriptionParam = hasAiSubscriptionParam ? searchParams.get(AI_SUBSCRIPTION_ID_PARAM) : null;
+  const handleDetailDialogOpenChangeWithDeepLink = useCallback((nextOpen: boolean) => {
+    if (!nextOpen) setPendingAiDeepLinkId(null);
+    handleDetailDialogOpenChange(nextOpen);
+  }, [handleDetailDialogOpenChange]);
+  useEffect(() => {
+    if (!hasAiSubscriptionParam) {
+      consumedAiDeepLinkRef.current = null;
+      return;
+    }
+    const consumeKey = `${location.key}:${rawAiSubscriptionParam ?? ""}`;
+    if (consumedAiDeepLinkRef.current === consumeKey) return;
+    consumedAiDeepLinkRef.current = consumeKey;
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete(AI_SUBSCRIPTION_ID_PARAM);
+    const nextSearch = nextParams.toString();
+    navigate({ pathname: location.pathname, search: nextSearch ? `?${nextSearch}` : "", hash: location.hash }, { replace: true, state: location.state as unknown });
+    const targetId = parseDeepLinkSubscriptionId(rawAiSubscriptionParam);
+    if (!targetId) {
+      setPendingAiDeepLinkId(null);
+      toast.error(t("error.invalidParams"));
+      return;
+    }
+    setPendingAiDeepLinkId(targetId);
+    handleViewDetails(targetId);
+  }, [handleViewDetails, hasAiSubscriptionParam, location.hash, location.key, location.pathname, location.state, navigate, rawAiSubscriptionParam, searchParams, t]);
+  useEffect(() => {
+    if (!pendingAiDeepLinkId) return;
+    if (!detailDialogOpen) { setPendingAiDeepLinkId(null); return; }
+    if (detailPending) return;
+    if (selectedDetailSubscription?.id === pendingAiDeepLinkId) { setPendingAiDeepLinkId(null); return; }
+    setPendingAiDeepLinkId(null);
+    handleDetailDialogOpenChange(false);
+    toast.error(getDisplayErrorMessage(detailError, t("error.generic")));
+  }, [detailDialogOpen, detailError, detailPending, handleDetailDialogOpenChange, pendingAiDeepLinkId, selectedDetailSubscription, t]);
   const calendarDialog = useSubscriptionCalendarDialog(displaySourceSubscriptions);
   const selectedStatus = config.statuses.find((status) => status.value === statusFilter);
   const statusFilterLabel = statusFilter === "all"
@@ -690,7 +739,7 @@ const Subscriptions = () => {
       />
       <SubscriptionDetailDialog
         open={detailDialogOpen}
-        onOpenChange={handleDetailDialogOpenChange}
+        onOpenChange={handleDetailDialogOpenChangeWithDeepLink}
         subscription={selectedDetailSubscription}
         loadingPreview={selectedDetailCollectionItem}
         onEditSubscription={handleEditFromDetail}

@@ -1,4 +1,4 @@
-# 二次开发指南（Renewlet fork · 拼车）
+# 二次开发指南（Renewlet fork · 拼车 / AI 中心）
 
 本仓库基于上游 [zhiyingzzhou/renewlet](https://github.com/zhiyingzzhou/renewlet)，通过 **Cloudflare Builds** 连接
 GitHub 自动部署。本文档说明**如何在跟随上游更新的同时，安全地开发自己的功能而不被同步覆盖**。
@@ -41,7 +41,7 @@ git restore --source "${upstream_commit}" --staged --worktree -- ':/' "${exclude
 ## 3. 三层保护（本仓库已改造）
 
 ### Layer 1 — 排除层：`.upstream-sync-keep`
-清单里的路径（含整棵子目录与定制测试/配置，如 `e2e/cloudflare-check/carpool.spec.ts`、`e2e/cloudflare-check/playwright.carpool.config.ts`、`scripts/sync-renewlet-upstream-replay.test.mjs`）在镜像时用 `git pathspec :(exclude)` 跳过，**永不被上游覆盖/删除**。
+清单里的路径（含整棵子目录与定制测试/配置，如 `e2e/cloudflare-check/carpool.spec.ts`、`e2e/cloudflare-check/playwright.carpool.config.ts`、`e2e/cloudflare-check/ai-center.spec.ts`、`e2e/cloudflare-check/playwright.ai-center.config.ts`、`scripts/sync-renewlet-upstream-replay.test.mjs`）在镜像时用 `git pathspec :(exclude)` 跳过，**永不被上游覆盖/删除**。
 新增自定义目录或独立定制测试文件时，务必同步登记到这个文件。
 
 ### Layer 2 — Cloudflare 配置字段级保留（保留 JSONC 注释与格式）
@@ -96,19 +96,20 @@ workflow 会把结果 push 到该审查分支。核对差异、补丁、配置�
 - 上游 `apps/worker/src/index.ts` 的最小改动包括：import + `registerXxxRoutes(app)`、把 `/api/custom/<feature>/` 纳入全局同源 CSRF 校验（`requireSameOriginUnsafe`），以及在 `workerProductRouteManifest()` 中排除该前缀（避免 `pnpm check:route-parity` 将仅 Worker 侧接口误报为 Go 端缺失）。
 - 若需后台定时任务，不要在 `scheduled` 另起无界循环，而是像拼车提醒一样在 `apps/worker/src/cron.ts` 的 `runCronTick` 中复用同一 `CronBudget` 接入，并将 `cron.ts` 与 `index.ts` 的改动一起收进补丁（见 `patches/0002-mount-carpool-routes.patch`）。
 - 复用上游 `requireAuth(request, env)` 鉴权、`http.ts` 响应助手、全局 locale middleware 与 `onError`。
-- 自定义数据表与索引在 `apps/worker/src/custom/carpool/schema.ts` 用运行时 `CREATE TABLE IF NOT EXISTS` / 幂等 `ALTER TABLE` 懒建与补列（`ensureCarpoolSchema` / `ensureCarpoolCronSchema`），不占用上游迁移编号、不依赖 `wrangler d1 migrations apply` 流水线。
+- 自定义数据表与索引在 `apps/worker/src/custom/carpool/schema.ts` 与 `apps/worker/src/custom/ai-center/schema.ts` 用运行时 `CREATE TABLE IF NOT EXISTS` / 幂等 `ALTER TABLE` 懒建与补列（`ensureCarpoolSchema` / `ensureCarpoolCronSchema` / `ensureAiCenterSchema`），不占用上游迁移编号、不依赖 `wrangler d1 migrations apply` 流水线。
 
 > 除补丁中登记的最小接入点外，只**引用（import）**上游函数、不散改上游文件。上游若改了被引用的签名或核心文件上下文，`pnpm check:cloudflare` / 同步时的 `git apply` 会直接报错，不会静默出错。
 
 ## 6. 如何加一个前端栏目
 
 - 页面与组件全部放 `apps/web/src/custom/<feature>/`（已被排除保护）。
-- 只有**两处**核心注册需要动，且做成补丁：
-  - `apps/web/src/App.tsx`：加一条 `<Route>`。
-  - `apps/web/src/components/header.tsx`：加一个导航项。
+- 只有极少核心接入点需要动，且做成补丁：
+  - `apps/web/src/App.tsx`：加懒加载 `<Route>`（`/carpool`、`/ai-center`）。
+  - `apps/web/src/components/header.tsx`：加导航项（其中 `/ai-center` 仅在 Cloudflare 运行面显示）。
+  - `apps/web/src/pages/subscriptions.tsx`：消费 `?aiSubscriptionId=<id>` 深链参数自动打开订阅详情弹窗。
 - **保留客户端包体预算不放宽**：新增导航项不能破坏上游 `apps/web/scripts/check-client-bundle-budget.mjs` 压缩预算；本仓库通过 `patches/0004-client-lazy-loading.patch` 将 `SystemUpdateDialog` 与 `AddToCalendarDialog` 两个弹窗正文拆分为按需加载（配套新增 2 份 loader 单测及适配 4 份既有单测）来维持预算余量。
 - 生成补丁时须显式指定锁定上游基线 `"${UPSTREAM_COMMIT}"`（且全部目标文件含新增文件已跟踪或先 `git add -N`），切勿直接运行无基线 `git diff` 覆盖补丁：
-  `git diff "${UPSTREAM_COMMIT}" -- apps/web/src/App.tsx apps/web/src/components/header.tsx > patches/0001-register-carpool-nav.patch`（完整 6 份补丁的生成命令见 `patches/README.md`；其中 `0006-go-security.patch` 为临时安全补丁，上游已修复时须移除以免降级）。
+  `git diff "${UPSTREAM_COMMIT}" -- apps/web/src/App.tsx apps/web/src/components/header.tsx apps/web/src/pages/subscriptions.tsx > patches/0001-register-carpool-nav.patch`（完整 6 份补丁的生成命令见 `patches/README.md`；其中 `0006-go-security.patch` 为临时安全补丁，上游已修复时须移除以免降级）。
 
 ---
 
@@ -133,9 +134,9 @@ workflow 会把结果 push 到该审查分支。核对差异、补丁、配置�
 | 拼车 API（`/api/custom/carpool/*`） | `apps/worker/src/custom/carpool/routes.ts`（读写与原子写入见 `store.ts`、`subscription-write.ts`、`notification-store.ts`） |
 | 自定义表与懒迁移 | `apps/worker/src/custom/carpool/schema.ts`（含 Cron 低开销 `sqlite_master` 探测，以及旧库 6 表升级补齐第 7 张 `carpool_reminder_progress`、`kind` 列与索引） |
 | 拼车定时提醒与预算调度 | `apps/worker/src/custom/carpool/reminders.ts`、`apps/worker/src/custom/carpool/reminder-progress.ts` |
-| Worker 路由 + Cron 接入补丁 | `patches/0002-mount-carpool-routes.patch`（同时改动 `apps/worker/src/index.ts` 与 `apps/worker/src/cron.ts`） |
-| 前端栏目 | `apps/web/src/custom/carpool/` |
-| 路由/导航注册补丁 | `patches/0001-register-carpool-nav.patch`（`App.tsx`、`header.tsx`） |
+| Worker 路由 + Cron 接入补丁 | `patches/0002-mount-carpool-routes.patch`（`apps/worker/src/index.ts` 同时挂载 `/api/custom/carpool/*` 与 `/api/custom/ai-center/state`，纳入同源 CSRF 并排除路由对等清单；`apps/worker/src/cron.ts` 接入拼车定时提醒） |
+| 前端栏目 | `apps/web/src/custom/carpool/`、`apps/web/src/custom/ai-center/` |
+| 路由/导航/深链注册补丁 | `patches/0001-register-carpool-nav.patch`（`App.tsx`、`header.tsx`、`pages/subscriptions.tsx`） |
 | UI / i18n 守卫排除补丁 | `patches/0003-exempt-custom-dir-from-product-ui-guards.patch`（`check-form-field-layout.mjs`、`check-i18n-catalogs.mjs`） |
 | 客户端预算与弹窗按需加载补丁 | `patches/0004-client-lazy-loading.patch`（保留客户端包体预算，按需加载 `SystemUpdateDialog` 与 `AddToCalendarDialog` 两个弹窗正文；含 4 个新增正文/loader 单测文件与 4 份既有单测适配，共 10 个文件） |
 | 已过期订阅红色提示补丁 | `patches/0005-expired-subscription-colors.patch`（`subscription-status-badge.tsx`、`subscription-card.tsx` 及 `subscription-card.test.tsx`，恢复仅 `expired` 订阅的红色标签、相对日期提示与卡片边框） |
@@ -165,22 +166,47 @@ workflow 会把结果 push 到该审查分支。核对差异、补丁、配置�
 
 ---
 
+## 7.5 本仓库的自定义功能：AI 中心（Cloudflare 专用）
+
+AI 中心提供多平台 AI 账号归档、邮箱/卡名/尾号反查、有效到期与拼车费用核算视图，**仅在 Cloudflare Worker 运行面启用**：前端 `/ai-center` 导航入口通过 `isCloudflareRuntime` 控制显示，后端仅提供 `GET /api/custom/ai-center/state` 与 `PUT /api/custom/ai-center/state`（由 `patches/0002-mount-carpool-routes.patch` 在 `apps/worker/src/index.ts` 挂载、纳入同源 CSRF 校验并从 `workerProductRouteManifest` 排除；前端路由、导航与 `/subscriptions?aiSubscriptionId=` 详情深链由 `patches/0001-register-carpool-nav.patch` 接入 `App.tsx`、`header.tsx`、`pages/subscriptions.tsx`）。
+
+### 核心语义与边界
+
+- **AI 关联不改原数据**：关联、编辑元数据或移出 AI 中心仅原子写入 3 张 `ai_center_*` 表（受 `revision` 乐观锁与 `subscriptions.user_id` 归属守卫保护），**绝不修改或删除**上游 `subscriptions`、家庭共享 `cost_sharing_json` 或 `carpool_*` 表中的任何数据。可选覆盖字段留空时实时跟随拼车/订阅自动提取值，不固化覆盖。
+- **无额度管理与敏感凭据拦截**：AI 中心**不管理** API 额度/用量配额，也不保存密码、CVV、完整银行卡号或 API Key/Token（前后端契约拒绝完整卡号与明文凭据；前端隐私模式在视图层严格脱敏邮箱、卡名、尾号、原始订阅名与拼车成员名）。
+- **拼车只读与金额语义**：AI 中心对拼车数据为**只读聚合**（成员微信/邮箱/备注不透传，仅提供前往 `/carpool?planId=...&subscriptionId=...` 与 `/subscriptions?aiSubscriptionId=...` 的跳转）。仅当订阅挂靠至少一个拼车计划且 `enabled=true` 时计为拼车；月均费用、**拼车月均应收（预计应收，非已收）**与预计个人承担均按 `subscriptionId` 去重计算一次（同时挂靠多个计划不重复计费），复用 `carpool-amounts` 口径，排除已过期/暂停/取消与一次性买断，缺失汇率时明确提示暂不可计算，绝不按 1:1 折算。
+
+### 自定义表（3 张 `ai_center_*` 表）
+
+均在 `apps/worker/src/custom/ai-center/schema.ts` 通过 `ensureAiCenterSchema` 运行时幂等懒建（另建 2 个排序索引 `idx_ai_center_platform_user_order`、`idx_ai_center_link_user_order`），不占用上游 D1 迁移编号：
+
+| 自定义表 | 用途 |
+|---|---|
+| `ai_center_state` | 按 `user_id` 保存乐观锁版本号 `revision` 与创建/更新时间 |
+| `ai_center_platform` | 用户级 AI 平台列表（内置默认平台与自定义平台）、置顶标记与展示顺序 |
+| `ai_center_link` | 订阅与 AI 平台的关联记录及可选覆盖元数据（别名、邮箱、卡名、4 位卡尾号、套餐、登录方式、用途、账号状态） |
+
+---
+
 ## 8. xufei 专用验收与备份恢复注意事项
 
 ### 合并前本地验收（离线，不触碰远端 D1 / 不发真实通知）
 
 - **守卫检查**：`pnpm check:file-lines`（手写文件 ≤ 800 行）、`pnpm check:route-parity`、`pnpm check:deploy`（含离线同步回放 `scripts/sync-renewlet-upstream-replay.test.mjs`）。
-- **Cloudflare 类型与 Worker 真实单测**：`pnpm check:cloudflare`（已包含 `@renewlet/cloudflare` 非性能单测，覆盖普通订阅与续订、0040→0048 本地合成迁移演练 `upgrade-migration.test.ts`、拼车路由/并发写入/定时提醒与全 tick 资源计数 `reminders*.test.ts`）。
-- **Web 与共享包单测**：`pnpm --filter @renewlet/shared test:run`、`pnpm --filter @renewlet/client test:run`（含拼车前端单测与 2 个按需加载弹窗 loader 单测）。
+- **Cloudflare 类型与 Worker 真实单测**：`pnpm check:cloudflare`（已包含 `@renewlet/cloudflare` 非性能单测，覆盖普通订阅与续订、0040→0048 本地合成迁移演练 `upgrade-migration.test.ts`、拼车路由/并发写入/定时提醒与全 tick 资源计数 `reminders*.test.ts`，以及 AI 中心本地识别/存储/路由单测 `custom/ai-center/*.test.ts`）。
+- **Web 与共享包单测**：`pnpm --filter @renewlet/shared test:run`、`pnpm --filter @renewlet/client test:run`（含拼车前端与深链单测、AI 中心模型/页面单测及 2 个按需加载弹窗 loader 单测）。
 - **Cloudflare 离线构建与预算校验（不部署）**：`pnpm build:cloudflare`（执行前端构建、CSP 与 `check-client-bundle-budget.mjs` 压缩预算校验，并对 Worker 运行 `wrangler deploy --dry-run`，不会部署到远端）。
-- **本地隔离独立 Playwright E2E（如需跑浏览器验收）**：仅使用 `e2e/cloudflare-check/playwright.carpool.config.ts` 指向本地回环 HTTP 站点，严禁指向生产或远端 Cloudflare 站点：
-  - 用例发现（零凭据依赖）：`pnpm exec playwright test -c e2e/cloudflare-check/playwright.carpool.config.ts --list`
-  - 本地隔离执行：`RENEWLET_E2E_BASE_URL=http://127.0.0.1:8787 RENEWLET_E2E_EMAIL=<local-test-email> RENEWLET_E2E_PASSWORD=<local-test-password> pnpm exec playwright test -c e2e/cloudflare-check/playwright.carpool.config.ts`（可选 `RENEWLET_E2E_WRITE_SCOPE=readonly` 跳过合成写删用例）。
+- **本地隔离独立 Playwright E2E（如需跑浏览器验收）**：仅使用独立配置指向本地回环 HTTP 站点，严禁指向生产或远端 Cloudflare 站点（均不污染线上巡检套件 `playwright.cloudflare-check.config.ts`）：
+  - 类型检查：`pnpm typecheck:e2e`
+  - 拼车用例发现（零凭据依赖）：`pnpm exec playwright test -c e2e/cloudflare-check/playwright.carpool.config.ts --list`
+  - 拼车本地隔离执行：`RENEWLET_E2E_BASE_URL=http://127.0.0.1:8787 RENEWLET_E2E_EMAIL=<local-test-email> RENEWLET_E2E_PASSWORD=<local-test-password> pnpm exec playwright test -c e2e/cloudflare-check/playwright.carpool.config.ts`（可选 `RENEWLET_E2E_WRITE_SCOPE=readonly` 跳过合成写删用例）。
+  - AI 中心用例发现（零凭据依赖）：`pnpm exec playwright test -c e2e/cloudflare-check/playwright.ai-center.config.ts --list`
+  - AI 中心本地隔离执行（写入用例须显式开启 `RENEWLET_E2E_WRITE_SCOPE=temporary-write-delete` 且仅允许在隔离空合成用户上运行，未设置时仅跑只读导航/刷新/溢出校验）：`RENEWLET_E2E_BASE_URL=http://127.0.0.1:18795 RENEWLET_E2E_EMAIL=<isolated-empty-user-email> RENEWLET_E2E_PASSWORD=<isolated-empty-user-password> RENEWLET_E2E_WRITE_SCOPE=temporary-write-delete pnpm exec playwright test -c e2e/cloudflare-check/playwright.ai-center.config.ts`
 
 ### 备份、升级与回退红线
 
-- **普通应用导出 / 云备份不含拼车自定义表**：Renewlet 的浏览器导入/导出与 WebDAV/S3 云备份（`renewlet-export` v1）仅导出上游表数据（`subscriptions` 及其基础 `cost_sharing_json`、`settings`、`customConfig`、`exchangeRateSnapshots`、私有图标资产），**不包含**任何 `carpool_*` 自定义表（旧库已有的 6 张拼车表及升级后新增的第 7 张 `carpool_reminder_progress`）。
-- **升级前必须先做完整 D1 SQL 导出**：任何远端升级或排他迁移前，先按 `docs/cloudflare-workers-deploy.zh-CN.md` 执行 `wrangler d1 export` 导出完整 D1（涵盖上游表与当前库中已有的全部 `carpool_*` 表——旧库为 6 张，升级后由懒迁移/Cron 补齐第 7 张 `carpool_reminder_progress`），并妥善保存部署编排器记录的 D1 Time Travel `bookmark` 与旧 Worker `version-id`。
+- **普通应用导出 / 云备份不含自定义表**：Renewlet 的浏览器导入/导出与 WebDAV/S3 云备份（`renewlet-export` v1）仅导出上游表数据（`subscriptions` 及其基础 `cost_sharing_json`、`settings`、`customConfig`、`exchangeRateSnapshots`、私有图标资产），**不包含**任何 `carpool_*`（7 张表）或 `ai_center_*`（3 张表）自定义表。
+- **升级前必须先做完整 D1 SQL 导出**：任何远端升级或排他迁移前，先按 `docs/cloudflare-workers-deploy.zh-CN.md` 执行 `wrangler d1 export` 导出完整 D1（涵盖上游表、全部 `carpool_*` 表及 3 张 `ai_center_*` 表），并妥善保存部署编排器记录的 D1 Time Travel `bookmark` 与旧 Worker `version-id`。
 - **排他迁移后禁止单独回退 Worker**：包含 `_exclusive_` 排他迁移（如 0041/0044/0045/0046）或派生状态回填（v5）的升级落库后，**严禁**在 Cloudflare 控制台或 CLI 中单独回滚 Worker 版本而不恢复 D1；如需回退，必须先审查 checkpoint 之后的所有写入，再使用统一的 `pnpm cloudflare:deploy:recover`（先切维护模式并排空后台任务，D1 restore 成功后才回滚 Worker 与触发器；或用升级前完整 SQL 导出重建替代 D1 后按同一维护优先流程切换）。
 
 ---

@@ -115,7 +115,7 @@ export interface CarpoolPlanDetail extends CarpoolPlanSummary {
   subscriptions: CarpoolSubscriptionView[];
 }
 
-interface SubscriptionViewRow {
+export interface SubscriptionViewRow {
   id: string;
   name: string;
   logo: string | null;
@@ -147,7 +147,7 @@ interface OverlayRow {
   amount_cny: number | null;
 }
 
-interface CarMeta {
+export interface CarMeta {
   account: string | null;
   cardLast4: string | null;
 }
@@ -156,7 +156,7 @@ function overlayKey(subscriptionId: string, memberId: string): string {
   return `${subscriptionId} ${memberId}`;
 }
 
-async function fetchOverlayMap(env: Env, userId: string): Promise<Map<string, CarpoolMemberMeta>> {
+export async function fetchOverlayMap(env: Env, userId: string): Promise<Map<string, CarpoolMemberMeta>> {
   const overlays = await env.DB.prepare(
     `SELECT subscription_id, member_id, join_date, expiry_date, status, billing_cycle, custom_days, auto_calc_expiry, reminder_days, wechat, email, amount_cny
      FROM carpool_member_meta WHERE user_id = ?`,
@@ -181,7 +181,7 @@ async function fetchOverlayMap(env: Env, userId: string): Promise<Map<string, Ca
   return map;
 }
 
-async function fetchCarMetaMap(env: Env, userId: string): Promise<Map<string, CarMeta>> {
+export async function fetchCarMetaMap(env: Env, userId: string): Promise<Map<string, CarMeta>> {
   const rows = await env.DB.prepare(`SELECT subscription_id, account, card_last4 FROM carpool_subscription_meta WHERE user_id = ?`)
     .bind(userId)
     .all<{ subscription_id: string; account: string | null; card_last4: string | null }>();
@@ -218,7 +218,7 @@ function resolveMemberReceivable(
   return { currency: member.currency || subscriptionCurrency, amount: member.amount };
 }
 
-function buildSubscriptionView(
+export function buildSubscriptionView(
   row: SubscriptionViewRow,
   overlayMap: Map<string, CarpoolMemberMeta>,
   carMetaMap: Map<string, CarMeta>,
@@ -317,7 +317,7 @@ function computeStats(subscriptions: CarpoolSubscriptionView[]): CarpoolPlanStat
   };
 }
 
-const SUBSCRIPTION_COLUMNS =
+export const SUBSCRIPTION_COLUMNS =
   "s.id, s.name, s.logo, s.price, s.currency, s.status, s.next_billing_date, s.updated_at, s.cost_sharing_json, s.billing_cycle, s.custom_days, s.custom_cycle_unit, s.one_time_term_count, s.one_time_term_unit";
 
 /** 列出用户所有 `active`（正在续费）订阅，用于把订阅加入计划的选择器与拼车提醒读取。 */
