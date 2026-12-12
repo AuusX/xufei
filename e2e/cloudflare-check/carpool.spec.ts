@@ -9,6 +9,7 @@
  * 4. 校验计划详情返回 `updatedAt`、成员保存请求携带 `expectedUpdatedAt` 及过期版本返回 409 冲突保护。
  */
 import { expect, test, type Locator, type Page, type Request, type Response, type TestInfo } from "@playwright/test";
+import { performanceExchangeRateCache } from "../support/exchange-rate-fixture";
 import { expectNoHorizontalOverflow } from "../support/layout";
 import { loginThroughCloudflareUI } from "./support/auth";
 import { temporaryWritesEnabled } from "./support/env";
@@ -25,15 +26,16 @@ import {
 } from "./support/network";
 import {
   cleanupTemporarySubscriptions,
-  createTemporarySubscription,
+  subscriptionCard,
 } from "./support/subscriptions";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-const SYNTH_PREFIX_BASE = "e2e-carpool-iso-";
+const SYNTH_PREFIX_BASE = "e2e-cp-";
 
 function createSyntheticPrefix(testInfo: TestInfo): string {
-  const slug = testInfo.project.name.replace(/[^a-z0-9]+/gi, "-").toLowerCase() || "local";
-  return `${SYNTH_PREFIX_BASE}${Date.now()}-${slug}-${testInfo.workerIndex}`;
+  const slug = (testInfo.project.name.replace(/[^a-z0-9]+/gi, "-").toLowerCase() || "local").slice(0, 12).replace(/-+$/, "");
+  // 拼车计划名上限 60 字符；紧凑前缀保证追加 `-mob-plan` 后仍在合法范围内。
+  return `${SYNTH_PREFIX_BASE}${Date.now().toString(36)}-${slug}-w${testInfo.workerIndex}`;
 }
 
 function requireIsolatedLocalBaseURL(): string {
@@ -53,6 +55,15 @@ function requireIsolatedLocalBaseURL(): string {
 }
 
 async function isolateBrowserNetwork(page: Page, allowedOrigin: string): Promise<void> {
+  // 预置隔离浏览器本地汇率缓存，避免前端在断网隔离下请求外部汇率源产生预期外的控制台告警。
+  const today = new Date().toISOString().slice(0, 10);
+  const exchangeRateCache = performanceExchangeRateCache(today);
+  await page.addInitScript(({ key, value }) => {
+    if (location.protocol === "http:" || location.protocol === "https:") {
+      localStorage.setItem(key, JSON.stringify({ ...value, cachedAt: Date.now() }));
+    }
+  }, exchangeRateCache);
+
   // 阻断一切非回环目标请求，防止测试过程意外触发外部 webhook、汇率或生产端点。
   await page.route("**/*", async (route) => {
     const url = route.request().url();
@@ -74,14 +85,64 @@ async function isolateBrowserNetwork(page: Page, allowedOrigin: string): Promise
 }
 
 async function ensureIsolatedSession(page: Page, baseURL: string): Promise<void> {
+  const cookies = await page.context().cookies(baseURL);
+  const hasSessionCookie = cookies.some((cookie) => cookie.name === "renewlet_csrf" || cookie.name.startsWith("renewlet_"));
+  if (!hasSessionCookie) {
+    await loginThroughCloudflareUI(page, "/");
+    return;
+  }
   await page.goto(`${baseURL}/`);
-  const sessionCheck = await page.evaluate(async () => {
-    const response = await fetch("/api/app/auth/session", { credentials: "include" });
-    return response.ok;
-  });
-  if (!sessionCheck) {
+  if (new URL(page.url()).pathname === "/login") {
     await loginThroughCloudflareUI(page, "/");
   }
+}
+
+async function chooseSubscriptionDate(page: Page, dialog: Locator, label: string, selectedName: RegExp): Promise<void> {
+  const dateButton = dialog.getByLabel(label, { exact: true });
+  await expect(dateButton).toBeVisible();
+  await dateButton.click();
+
+  const calendar = page.getByRole("grid").first();
+  await expect(calendar).toBeVisible();
+
+  const today = calendar.getByRole("button", { name: /Today|今天/ }).first();
+  const selectedDayButton =
+    (await today.count()) > 0
+      ? today
+      : calendar.locator("button:not([disabled])").filter({ hasText: /^\d+$/ }).first();
+  await selectedDayButton.click();
+  await expect(dialog.getByRole("button", { name: selectedName }).first()).toBeVisible();
+
+  const expandedDateButton = dialog.locator('button[aria-expanded="true"]').first();
+  if (await expandedDateButton.count()) {
+    await page.keyboard.press("Escape");
+  }
+  await expect(calendar).toBeHidden();
+}
+
+async function createSyntheticSubscription(
+  page: Page,
+  values: { name: string; price: string },
+): Promise<void> {
+  await page.getByRole("button", { name: /添加第一个订阅|添加订阅/ }).first().click();
+  const dialog = page.getByRole("dialog", { name: "添加新订阅" });
+  await expect(dialog).toBeVisible();
+
+  await dialog.getByLabel("服务名称", { exact: true }).fill(values.name);
+  await dialog.getByLabel("价格", { exact: true }).fill(values.price);
+  await chooseSubscriptionDate(page, dialog, "开始日期（可选）", /开始日期.*\d{4}年\d{1,2}月\d{1,2}日/);
+  await chooseSubscriptionDate(page, dialog, "到期日期", /到期日期.*\d{4}年\d{1,2}月\d{1,2}日/);
+
+  const responsePromise = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === "/api/app/subscriptions" &&
+      response.request().method() === "POST",
+  );
+  await dialog.getByRole("button", { name: "添加订阅" }).click();
+  const response = await responsePromise;
+  expect(response.ok(), await response.text()).toBe(true);
+  await expect(dialog).toBeHidden();
+  await expect(subscriptionCard(page, values.name)).toBeVisible();
 }
 
 function expectNoCarpoolNotificationSideEffects(monitor: NetworkMonitor, label: string): void {
@@ -372,7 +433,7 @@ test.describe("carpool desktop (isolated local cloudflare)", () => {
       await ensureIsolatedSession(page, baseURL);
       await page.goto(`${baseURL}/subscriptions`);
       await expect(page.getByRole("heading", { name: "订阅列表" })).toBeVisible();
-      await createTemporarySubscription(page, { name: subscriptionName, price: "120.00" });
+      await createSyntheticSubscription(page, { name: subscriptionName, price: "120.00" });
 
       const subBefore = await readSubscriptionSummaryFromApi(page, subscriptionName);
       const { planId, subscriptionId, detailUpdatedAt } = await createPlanAndAttachSubscription(
@@ -521,7 +582,7 @@ test.describe("carpool mobile (isolated local cloudflare)", () => {
       await ensureIsolatedSession(page, baseURL);
       await page.goto(`${baseURL}/subscriptions`);
       await expect(page.getByRole("heading", { name: "订阅列表" })).toBeVisible();
-      await createTemporarySubscription(page, { name: subscriptionName, price: "90.00" });
+      await createSyntheticSubscription(page, { name: subscriptionName, price: "90.00" });
 
       const { planId, subscriptionId, detailUpdatedAt } = await createPlanAndAttachSubscription(
         page,
