@@ -115,7 +115,7 @@ const DEFAULT_BADGE_COLOR = "hsl(var(--primary))";
 const CARD_ACTION_MENU_CONTENT_CLASSNAME = "pointer-events-auto w-max min-w-40";
 const CARD_ACTION_MENU_ITEM_CLASSNAME = "gap-2.5 px-2.5 py-2 text-sm whitespace-nowrap";
 
-type SubscriptionCardMetaTone = "muted" | "warning";
+type SubscriptionCardMetaTone = "muted" | "warning" | "destructive";
 
 type SubscriptionCardMetaItem = {
   key: string;
@@ -129,6 +129,7 @@ type SubscriptionCardMetaItem = {
 const metaToneClassNames = {
   muted: "text-card-caption",
   warning: "text-warning-ink",
+  destructive: "text-destructive",
 } satisfies Record<SubscriptionCardMetaTone, string>;
 
 function SubscriptionCardMetaToken({ item }: { item: SubscriptionCardMetaItem }) {
@@ -271,7 +272,7 @@ function SubscriptionCardComponent({
       ? t("subscription.card.renewsToday")
       : t("subscription.card.renewsInDays", { days: daysUntilRenewal });
   })();
-  const billingStatusTone: SubscriptionCardMetaTone = isRenewingSoon ? "warning" : "muted";
+  const billingStatusTone: SubscriptionCardMetaTone = isExpired ? "destructive" : isRenewingSoon ? "warning" : "muted";
   const paymentConfig = subscription.paymentMethod ? paymentMethodByValue.get(subscription.paymentMethod) : undefined;
   const paymentMethodLabel = subscription.paymentMethod
     ? paymentConfig
@@ -385,8 +386,9 @@ function SubscriptionCardComponent({
         "group relative h-full overflow-hidden rounded-xl border border-border bg-card p-5 shadow-card transition-colors hover:bg-card-hover",
         onViewDetails && "cursor-pointer",
         selectionMode && "cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-card-focus",
+        isExpired && "border-destructive/40",
         (isRenewingSoon || isTrialEndingSoon) && "border-warning/40",
-        // 临期与选择可同时成立，选中卡面优先，日期和徽标继续表达业务状态。
+        // 过期、临期与选择可同时成立，选中卡面优先，日期和徽标继续表达业务状态。
         selectionMode && selected && "border-primary bg-card-selected ring-1 ring-primary/40 hover:bg-card-selected",
       )}
     >

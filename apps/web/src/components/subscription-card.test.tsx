@@ -630,15 +630,41 @@ describe("SubscriptionCard", () => {
   it("renders overdue active subscriptions with the expired status treatment", () => {
     renderSubscriptionCard({ status: "active", nextBillingDate: assertDateOnly("2026-05-15") });
 
-    const statusBadge = screen.getByText("已过期").closest("div");
-    const expiredDateText = screen.getByText("已过期 3 天");
-    const card = statusBadge?.closest(".group");
+    const statusBadge = within(screen.getByTestId("subscription-card-badge-status")).getByText("已过期").closest("div");
+    const expiredDateText = screen.getByTestId("subscription-card-meta-relative-billing");
+    const startDateMeta = screen.getByTestId("subscription-card-meta-start-date");
+    const billingDateMeta = screen.getByTestId("subscription-card-meta-billing-date");
+    const card = screen.getByTestId("subscription-card");
 
-    expect(statusBadge).toHaveClass("bg-muted", "text-secondary-foreground", "border-border");
-    expect(expiredDateText.closest("div")).toHaveClass("text-card-caption");
-    expect(card).toHaveClass("border-border", "bg-card", "hover:bg-card-hover");
-    expect(card).not.toHaveClass("border-destructive/40");
+    expect(statusBadge).toHaveClass("border-destructive/20", "bg-destructive/10", "text-destructive");
+    expect(expiredDateText).toHaveTextContent("已过期 3 天");
+    expect(expiredDateText).toHaveClass("text-destructive");
+    expect(startDateMeta).toHaveClass("text-card-caption");
+    expect(startDateMeta).not.toHaveClass("text-destructive");
+    expect(billingDateMeta).toHaveClass("text-card-caption");
+    expect(billingDateMeta).not.toHaveClass("text-destructive");
+    expect(card).toHaveClass("border-destructive/40", "bg-card", "hover:bg-card-hover");
+    expect(card).not.toHaveClass("border-border");
     expectMetaFlowItemsInOrder("开始: 2026/5/15", "到期: 2026/5/15", "已过期 3 天");
+  });
+
+  it("renders explicit expired subscriptions with red badge, border, and relative date cues", () => {
+    renderSubscriptionCard({ status: "expired", nextBillingDate: assertDateOnly("2026-05-20") });
+
+    const statusBadge = within(screen.getByTestId("subscription-card-badge-status")).getByText("已过期").closest("div");
+    const relativeBilling = screen.getByTestId("subscription-card-meta-relative-billing");
+    const startDateMeta = screen.getByTestId("subscription-card-meta-start-date");
+    const billingDateMeta = screen.getByTestId("subscription-card-meta-billing-date");
+    const card = screen.getByTestId("subscription-card");
+
+    expect(statusBadge).toHaveClass("border-destructive/20", "bg-destructive/10", "text-destructive");
+    expect(relativeBilling).toHaveTextContent("已过期");
+    expect(relativeBilling).toHaveClass("text-destructive");
+    expect(startDateMeta).toHaveClass("text-card-caption");
+    expect(billingDateMeta).toHaveClass("text-card-caption");
+    expect(card).toHaveClass("border-destructive/40", "bg-card", "hover:bg-card-hover");
+    expect(card).not.toHaveClass("border-border", "border-warning/40");
+    expectMetaFlowItemsInOrder("开始: 2026/5/15", "到期: 2026/5/20", "已过期");
   });
 
   it.each(["active", "trial", "expired", "paused", "cancelled"] as const)(
@@ -653,16 +679,38 @@ describe("SubscriptionCard", () => {
       const card = screen.getByTestId("subscription-card");
       expect(card).toHaveAttribute("aria-checked", "true");
       expect(card).toHaveClass("border-primary", "bg-card-selected", "hover:bg-card-selected");
-      expect(card).not.toHaveClass("border-warning/40");
+      expect(card).not.toHaveClass("border-warning/40", "border-destructive/40");
       expect(within(card).getByRole("button", { name: "更多操作" })).toBeEnabled();
     },
   );
 
+  it("keeps the selected surface priority over expired borders for overdue active subscriptions", () => {
+    renderSubscriptionCard(
+      { status: "active", nextBillingDate: assertDateOnly("2026-05-15") },
+      {},
+      { selectionMode: true, selected: true },
+    );
+
+    const card = screen.getByTestId("subscription-card");
+    const statusBadge = within(screen.getByTestId("subscription-card-badge-status")).getByText("已过期").closest("div");
+    const relativeBilling = screen.getByTestId("subscription-card-meta-relative-billing");
+
+    expect(card).toHaveClass("border-primary", "bg-card-selected", "hover:bg-card-selected");
+    expect(card).not.toHaveClass("border-destructive/40");
+    expect(statusBadge).toHaveClass("border-destructive/20", "bg-destructive/10", "text-destructive");
+    expect(relativeBilling).toHaveClass("text-destructive");
+  });
+
   it("does not render relative renewal days for overdue paused subscriptions", () => {
     renderSubscriptionCard({ status: "paused", nextBillingDate: assertDateOnly("2026-05-12") });
     const metaFlow = screen.getByTestId("subscription-card-meta-flow");
+    const statusBadge = screen.getByText("已暂停").closest("div");
+    const card = screen.getByTestId("subscription-card");
 
-    expect(screen.getByText("已暂停")).toBeInTheDocument();
+    expect(statusBadge).toHaveClass("border-border", "bg-muted", "text-secondary-foreground");
+    expect(statusBadge).not.toHaveClass("text-destructive");
+    expect(card).toHaveClass("border-border", "bg-card", "hover:bg-card-hover");
+    expect(card).not.toHaveClass("border-destructive/40");
     expectMetaFlowItemsInOrder("开始: 2026/5/15", "到期: 2026/5/12");
     expect(within(metaFlow).queryByText("-6 天后续费")).not.toBeInTheDocument();
     expect(within(metaFlow).queryByText("已过期 6 天")).not.toBeInTheDocument();
@@ -680,8 +728,13 @@ describe("SubscriptionCard", () => {
   it("does not render relative renewal days for overdue cancelled subscriptions", () => {
     renderSubscriptionCard({ status: "cancelled", nextBillingDate: assertDateOnly("2026-05-12") });
     const metaFlow = screen.getByTestId("subscription-card-meta-flow");
+    const statusBadge = screen.getByText("已取消").closest("div");
+    const card = screen.getByTestId("subscription-card");
 
-    expect(screen.getByText("已取消")).toBeInTheDocument();
+    expect(statusBadge).toHaveClass("border-border", "bg-muted", "text-secondary-foreground");
+    expect(statusBadge).not.toHaveClass("text-destructive");
+    expect(card).toHaveClass("border-border", "bg-card", "hover:bg-card-hover");
+    expect(card).not.toHaveClass("border-destructive/40");
     expectMetaFlowItemsInOrder("开始: 2026/5/15", "到期: 2026/5/12");
     expect(within(metaFlow).queryByText("-6 天后续费")).not.toBeInTheDocument();
     expect(within(metaFlow).queryByText("已过期 6 天")).not.toBeInTheDocument();
