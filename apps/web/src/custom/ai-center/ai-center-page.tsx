@@ -10,9 +10,8 @@
  */
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Link2, Loader2, RefreshCw } from "lucide-react";
+import { Loader2 } from "lucide-react";
 import { Header } from "@/components/header";
-import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/sonner";
 import type { CarpoolCurrencyRates } from "@/custom/carpool/carpool-amounts";
 import { useExchangeRates } from "@/hooks/use-exchange-rates";
@@ -30,31 +29,38 @@ import {
   type SaveAiCenterStateInput,
 } from "./api";
 import {
-  addPlatformItem,
   computeAccountsSummaryCost,
-  deleteEmptyPlatformItem,
   filterAccountsByView,
   filterAiAccounts,
-  movePlatformItem,
+  isAiLinkDraftDirty,
   normalizePlatformOrder,
   readLastSelectedView,
-  renamePlatformItem,
   resolveAiAccountView,
   resolveValidViewId,
   sortAiAccounts,
   toAiLinkDraft,
-  togglePinPlatformItem,
   validateAndBuildAiLink,
   writeLastSelectedView,
   type AccountModeFilter,
   type AiCenterViewId,
   type AiLinkDraft,
 } from "./ai-center-model";
+import {
+  runAddPlatform,
+  runDeletePlatform,
+  runMovePlatform,
+  runRenamePlatform,
+  runTogglePinPlatform,
+} from "./use-ai-center-platform-actions";
 import { AccountRow } from "./account-row";
 import {
+  AiCenterConflictBanner,
   AiCenterEmptyState,
+  AiCenterErrorState,
+  AiCenterFilteredEmptyState,
   AiCenterHeaderBar,
   AiCenterSearchToolbar,
+  UnsavedDraftGuardBanner,
 } from "./ai-center-toolbar";
 import { CostSummaryBar } from "./cost-summary-bar";
 import { LinkSubscriptionsDialog } from "./link-subscriptions-dialog";
@@ -70,8 +76,16 @@ const DEFAULT_CONFLICT_MESSAGE = "数据已被其他页面或操作更新，请�
 interface EditingAccountSession {
   subscriptionId: string;
   revision: number;
+  initialDraft: AiLinkDraft;
   draft: AiLinkDraft;
 }
+
+type PendingDraftAction =
+  | { type: "switch-view"; view: AiCenterViewId }
+  | { type: "lookup"; query: string }
+  | { type: "edit-other"; subscriptionId: string }
+  | { type: "collapse-row"; subscriptionId: string }
+  | { type: "cancel-edit" };
 
 function useCurrentUserId(): string | null {
   return useSyncExternalStore(
@@ -137,10 +151,25 @@ export default function AiCenterPage() {
 
   const [editingAccount, setEditingAccount] = useState<EditingAccountSession | null>(null);
   const [editConflictMessage, setEditConflictMessage] = useState<string | null>(null);
+  const [pendingDraftAction, setPendingDraftAction] = useState<PendingDraftAction | null>(null);
 
   const [pageConflictMessage, setPageConflictMessage] = useState<string | null>(null);
   const [reloadingLatest, setReloadingLatest] = useState(false);
   const submittingRef = useRef(false);
+
+  const hasUnsavedDraft = Boolean(
+    editingAccount && isAiLinkDraftDirty(editingAccount.draft, editingAccount.initialDraft),
+  );
+
+  useEffect(() => {
+    if (!hasUnsavedDraft) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [hasUnsavedDraft]);
 
   // 切换登录用户时，恢复对应用户的上次视图并清理内存态隐私与草稿。
   useEffect(() => {
@@ -150,6 +179,7 @@ export default function AiCenterPage() {
     setExpandedSubId(null);
     setEditingAccount(null);
     setEditConflictMessage(null);
+    setPendingDraftAction(null);
     setLinkDialogOpen(false);
     setLinkConflictMessage(null);
     setManageDialogOpen(false);
@@ -174,9 +204,50 @@ export default function AiCenterPage() {
     [platforms, selectedView],
   );
 
-  const handleSelectView = (view: AiCenterViewId) => {
+  const applyViewSelection = (view: AiCenterViewId) => {
     setSelectedView(view);
     writeLastSelectedView(userId, view);
+    // 切换平台或快捷筛选时清理全局搜索与冲突的自用/拼车过滤，确保看到目标视图下的全部账号。
+    setSearchQuery("");
+    setModeFilter("all");
+  };
+
+  const handleSelectView = (view: AiCenterViewId) => {
+    if (hasUnsavedDraft && view !== activeView) {
+      setPendingDraftAction({ type: "switch-view", view });
+      return;
+    }
+    setPendingDraftAction(null);
+    applyViewSelection(view);
+  };
+
+  const applyLookupQuery = (query: string) => {
+    if (privacyMode) return;
+    setSearchQuery(query);
+    setSearchAllPlatforms(true);
+    // 卡号反查应覆盖自用与拼车全部账号，清除原有用途限制。
+    setModeFilter("all");
+  };
+
+  const handleLookupQuery = (query: string) => {
+    if (privacyMode) return;
+    if (hasUnsavedDraft) {
+      setPendingDraftAction({ type: "lookup", query });
+      return;
+    }
+    setPendingDraftAction(null);
+    applyLookupQuery(query);
+  };
+
+  const handleTogglePrivacy = () => {
+    setPrivacyMode((prev) => {
+      const next = !prev;
+      if (next) {
+        setSearchQuery("");
+        setPendingDraftAction(null);
+      }
+      return next;
+    });
   };
 
   const platformById = useMemo(
@@ -225,15 +296,17 @@ export default function AiCenterPage() {
     [activeView, allAccounts],
   );
 
+  const effectiveSearchQuery = privacyMode ? "" : searchQuery;
+
   const filteredAccounts = useMemo(
     () =>
       filterAiAccounts(allAccounts, {
         view: activeView,
         modeFilter,
-        searchQuery,
+        searchQuery: effectiveSearchQuery,
         searchAllPlatforms,
       }),
-    [activeView, allAccounts, modeFilter, searchAllPlatforms, searchQuery],
+    [activeView, allAccounts, effectiveSearchQuery, modeFilter, searchAllPlatforms],
   );
 
   const scopeSummary = useMemo(
@@ -248,7 +321,7 @@ export default function AiCenterPage() {
     [filteredAccounts, rates, convert],
   );
 
-  const hasSearch = searchQuery.trim().length > 0;
+  const hasSearch = effectiveSearchQuery.trim().length > 0;
   const isFiltered = hasSearch || modeFilter !== "all";
   const showPlatformTag =
     activeView === "all" ||
@@ -314,12 +387,15 @@ export default function AiCenterPage() {
           toast.error("账号已不在 AI 中心", { description: "该账号已被其他操作移出，已退出编辑。" });
           return;
         }
+        const latestDraft = toAiLinkDraft(latestLink);
         setEditingAccount({
           subscriptionId: latestLink.subscriptionId,
           revision: latest.revision,
-          draft: toAiLinkDraft(latestLink),
+          initialDraft: latestDraft,
+          draft: latestDraft,
         });
         setEditConflictMessage(null);
+        setPendingDraftAction(null);
       }
 
       if (context === "link") {
@@ -339,16 +415,64 @@ export default function AiCenterPage() {
     }
   };
 
-  const startEditingAccount = (subscriptionId: string) => {
-    if (!state) return;
+  const openEditSession = (subscriptionId: string) => {
+    if (!state || privacyMode) return;
     const link = links.find((l) => l.subscriptionId === subscriptionId);
     if (!link) return;
-    setEditingAccount({ subscriptionId, revision: state.revision, draft: toAiLinkDraft(link) });
+    const draft = toAiLinkDraft(link);
+    setExpandedSubId(subscriptionId);
+    setEditingAccount({ subscriptionId, revision: state.revision, initialDraft: draft, draft });
     setEditConflictMessage(null);
+    setPendingDraftAction(null);
+  };
+
+  const startEditingAccount = (subscriptionId: string) => {
+    if (!state || privacyMode) return;
+    if (hasUnsavedDraft && editingAccount?.subscriptionId !== subscriptionId) {
+      setPendingDraftAction({ type: "edit-other", subscriptionId });
+      return;
+    }
+    openEditSession(subscriptionId);
+  };
+
+  const handleToggleExpand = (subscriptionId: string) => {
+    const isCollapsing = expandedSubId === subscriptionId;
+    if (isCollapsing && editingAccount?.subscriptionId === subscriptionId && hasUnsavedDraft) {
+      setPendingDraftAction({ type: "collapse-row", subscriptionId });
+      return;
+    }
+    setExpandedSubId(isCollapsing ? null : subscriptionId);
+  };
+
+  const handleCancelEdit = () => {
+    if (hasUnsavedDraft) {
+      setPendingDraftAction({ type: "cancel-edit" });
+      return;
+    }
+    setEditingAccount(null);
+    setEditConflictMessage(null);
+    setPendingDraftAction(null);
+  };
+
+  const confirmDiscardAndContinue = () => {
+    const action = pendingDraftAction;
+    setEditingAccount(null);
+    setEditConflictMessage(null);
+    setPendingDraftAction(null);
+    if (!action) return;
+    if (action.type === "switch-view") {
+      applyViewSelection(action.view);
+    } else if (action.type === "lookup") {
+      applyLookupQuery(action.query);
+    } else if (action.type === "edit-other") {
+      openEditSession(action.subscriptionId);
+    } else if (action.type === "collapse-row") {
+      setExpandedSubId((prev) => (prev === action.subscriptionId ? null : prev));
+    }
   };
 
   const saveEditingAccount = async () => {
-    if (!state || !editingAccount) return;
+    if (!state || !editingAccount || privacyMode) return;
     const validPlatformIds = new Set(platforms.map((p) => p.id));
     const validated = validateAndBuildAiLink(editingAccount.draft, validPlatformIds);
     if (!validated.ok) {
@@ -365,6 +489,7 @@ export default function AiCenterPage() {
     if (res.ok) {
       setEditingAccount(null);
       setEditConflictMessage(null);
+      setPendingDraftAction(null);
     }
   };
 
@@ -411,71 +536,15 @@ export default function AiCenterPage() {
     return res.ok;
   };
 
-  const handleAddPlatform = async (name: string): Promise<boolean> => {
-    if (!state) return false;
-    const result = addPlatformItem(platforms, name);
-    if (!result.ok) {
-      toast.error("新增平台失败", { description: result.message });
-      return false;
-    }
-    const res = await commitState(
-      { revision: state.revision, platforms: result.platforms, links },
-      {
-        successMessage: `已新增平台「${result.created.name}」`,
-        onConflict: (msg) => setManageConflictMessage(msg),
-      },
-    );
-    return res.ok;
-  };
-
-  const handleRenamePlatform = async (platformId: string, name: string): Promise<boolean> => {
-    if (!state) return false;
-    const result = renamePlatformItem(platforms, platformId, name);
-    if (!result.ok) {
-      toast.error("改名失败", { description: result.message });
-      return false;
-    }
-    const res = await commitState(
-      { revision: state.revision, platforms: result.platforms, links },
-      { successMessage: "已更新平台名称", onConflict: (msg) => setManageConflictMessage(msg) },
-    );
-    return res.ok;
-  };
-
-  const handleTogglePinPlatform = (platformId: string) => {
-    if (!state) return;
-    void commitState(
-      { revision: state.revision, platforms: togglePinPlatformItem(platforms, platformId), links },
-      { successMessage: "已更新置顶状态", onConflict: (msg) => setManageConflictMessage(msg) },
-    );
-  };
-
-  const handleMovePlatform = (platformId: string, direction: "up" | "down") => {
-    if (!state) return;
-    void commitState(
-      {
-        revision: state.revision,
-        platforms: movePlatformItem(platforms, platformId, direction),
-        links,
-      },
-      { successMessage: "已调整平台顺序", onConflict: (msg) => setManageConflictMessage(msg) },
-    );
-  };
-
-  const handleDeletePlatform = (platformId: string) => {
-    if (!state) return;
-    const result = deleteEmptyPlatformItem(platforms, links, platformId);
-    if (!result.ok) {
-      toast.error("无法删除平台", { description: result.message });
-      return;
-    }
-    void commitState(
-      { revision: state.revision, platforms: result.platforms, links },
-      { successMessage: "已删除空平台", onConflict: (msg) => setManageConflictMessage(msg) },
-    ).then((res) => {
-      if (res.ok && activeView === platformId) handleSelectView("all");
-    });
-  };
+  const getPlatformActionCtx = () => ({
+    revision: state?.revision,
+    platforms,
+    links,
+    activeView,
+    commitState,
+    onConflict: (msg: string) => setManageConflictMessage(msg),
+    onResetToAll: () => handleSelectView("all"),
+  });
 
   const scopeLabel = getScopeLabel(activeView, platforms);
 
@@ -489,25 +558,12 @@ export default function AiCenterPage() {
             <span>正在加载 AI 中心…</span>
           </div>
         ) : stateQuery.isError ? (
-          <div className="mx-auto my-16 max-w-md rounded-2xl border bg-card p-6 text-center shadow-xs">
-            <AlertTriangle className="mx-auto h-8 w-8 text-destructive" />
-            <h1 className="mt-3 text-lg font-semibold">加载 AI 中心失败</h1>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {stateQuery.error instanceof Error
-                ? stateQuery.error.message
-                : "网络或服务异常，请重试"}
-            </p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="mt-4"
-              onClick={() => void stateQuery.refetch()}
-            >
-              <RefreshCw className="mr-1.5 h-4 w-4" />
-              重试
-            </Button>
-          </div>
+          <AiCenterErrorState
+            message={
+              stateQuery.error instanceof Error ? stateQuery.error.message : "网络或服务异常，请重试"
+            }
+            onRetry={() => void stateQuery.refetch()}
+          />
         ) : (
           <div className="mt-2 space-y-4 lg:grid lg:grid-cols-[240px_minmax(0,1fr)] lg:items-start lg:gap-6 lg:space-y-0">
             <PlatformSidebar
@@ -521,10 +577,10 @@ export default function AiCenterPage() {
               }}
             />
 
-            <div className="min-w-0 space-y-4">
+            <div className="min-w-0 space-y-2.5 sm:space-y-3.5">
               <AiCenterHeaderBar
                 privacyMode={privacyMode}
-                onTogglePrivacy={() => setPrivacyMode((prev) => !prev)}
+                onTogglePrivacy={handleTogglePrivacy}
                 isFetching={stateQuery.isFetching}
                 onRefresh={() => void stateQuery.refetch()}
                 unlinkedCount={unlinkedSubscriptions.length}
@@ -543,26 +599,11 @@ export default function AiCenterPage() {
               />
 
               {pageConflictMessage ? (
-                <div
-                  role="alert"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
-                >
-                  <span>{pageConflictMessage}</span>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={reloadingLatest}
-                    onClick={() => void reloadLatestState("page")}
-                  >
-                    {reloadingLatest ? (
-                      <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <RefreshCw className="mr-1 h-3.5 w-3.5" />
-                    )}
-                    加载最新数据
-                  </Button>
-                </div>
+                <AiCenterConflictBanner
+                  message={pageConflictMessage}
+                  reloading={reloadingLatest}
+                  onReload={() => void reloadLatestState("page")}
+                />
               ) : null}
 
               {allAccounts.length === 0 ? (
@@ -581,7 +622,7 @@ export default function AiCenterPage() {
                   />
 
                   <AiCenterSearchToolbar
-                    searchQuery={searchQuery}
+                    searchQuery={effectiveSearchQuery}
                     onSearchChange={setSearchQuery}
                     searchAllPlatforms={searchAllPlatforms}
                     onToggleSearchScope={() => setSearchAllPlatforms((prev) => !prev)}
@@ -590,35 +631,49 @@ export default function AiCenterPage() {
                     activeView={activeView}
                     scopeLabel={scopeLabel}
                     matchedCount={filteredAccounts.length}
+                    privacyMode={privacyMode}
+                    onExitPrivacyMode={() => setPrivacyMode(false)}
                   />
 
+                  {pendingDraftAction && hasUnsavedDraft ? (
+                    <UnsavedDraftGuardBanner
+                      message="当前账号有未保存的编辑草稿，继续操作将丢失修改。"
+                      confirmLabel="放弃草稿并继续"
+                      onKeepEditing={() => {
+                        setPendingDraftAction(null);
+                        if (editingAccount) setExpandedSubId(editingAccount.subscriptionId);
+                      }}
+                      onDiscardAndContinue={confirmDiscardAndContinue}
+                    />
+                  ) : hasUnsavedDraft &&
+                    editingAccount &&
+                    !filteredAccounts.some((a) => a.subscriptionId === editingAccount.subscriptionId) ? (
+                    <UnsavedDraftGuardBanner
+                      message="当前有未保存的账号编辑草稿（已被当前筛选隐藏）。"
+                      confirmLabel="放弃草稿"
+                      onKeepEditing={() => {
+                        setSearchQuery("");
+                        setModeFilter("all");
+                        setSelectedView("all");
+                        setExpandedSubId(editingAccount.subscriptionId);
+                      }}
+                      onDiscardAndContinue={() => {
+                        setEditingAccount(null);
+                        setEditConflictMessage(null);
+                      }}
+                    />
+                  ) : null}
+
                   {filteredAccounts.length === 0 ? (
-                    <div className="rounded-xl border border-dashed py-12 text-center">
-                      <p className="text-sm text-muted-foreground">
-                        {isFiltered
-                          ? "当前筛选条件下没有匹配的 AI 账号。"
-                          : `「${scopeLabel}」下暂无关联账号。`}
-                      </p>
-                      <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
-                        {isFiltered ? (
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => {
-                              setSearchQuery("");
-                              setModeFilter("all");
-                            }}
-                          >
-                            重置筛选
-                          </Button>
-                        ) : null}
-                        <Button type="button" variant="outline" size="sm" onClick={openLinkDialog}>
-                          <Link2 className="mr-1.5 h-3.5 w-3.5" />
-                          关联已有订阅
-                        </Button>
-                      </div>
-                    </div>
+                    <AiCenterFilteredEmptyState
+                      isFiltered={isFiltered}
+                      scopeLabel={scopeLabel}
+                      onResetFilters={() => {
+                        setSearchQuery("");
+                        setModeFilter("all");
+                      }}
+                      onOpenLinkDialog={openLinkDialog}
+                    />
                   ) : (
                     <div className="space-y-2.5" aria-label="AI 账号列表">
                       {filteredAccounts.map((account, idx) => {
@@ -632,19 +687,14 @@ export default function AiCenterPage() {
                             platforms={platforms}
                             showPlatformTag={showPlatformTag}
                             privacyMode={privacyMode}
+                            onExitPrivacyMode={() => setPrivacyMode(false)}
                             today={today}
                             exchange={exchange}
                             expanded={expandedSubId === account.subscriptionId}
-                            onToggleExpand={() =>
-                              setExpandedSubId((prev) =>
-                                prev === account.subscriptionId ? null : account.subscriptionId,
-                              )
-                            }
-                            onLookupQuery={(query) => {
-                              setSearchQuery(query);
-                              setSearchAllPlatforms(true);
-                            }}
+                            onToggleExpand={() => handleToggleExpand(account.subscriptionId)}
+                            onLookupQuery={handleLookupQuery}
                             editingDraft={isThisEditing ? editingAccount.draft : null}
+                            hasUnsavedDraft={isThisEditing && hasUnsavedDraft}
                             saving={saveMutation.isPending}
                             conflictMessage={isThisEditing ? editConflictMessage : null}
                             reloadingLatest={reloadingLatest}
@@ -657,10 +707,7 @@ export default function AiCenterPage() {
                               )
                             }
                             onSaveEdit={() => void saveEditingAccount()}
-                            onCancelEdit={() => {
-                              setEditingAccount(null);
-                              setEditConflictMessage(null);
-                            }}
+                            onCancelEdit={handleCancelEdit}
                             onReloadLatest={() => void reloadLatestState("edit")}
                             onConfirmUnlink={() => void unlinkAccount(account.subscriptionId)}
                           />
@@ -684,7 +731,7 @@ export default function AiCenterPage() {
           platforms={platforms}
           today={today}
           privacyMode={privacyMode}
-          onTogglePrivacyMode={() => setPrivacyMode((prev) => !prev)}
+          onTogglePrivacyMode={handleTogglePrivacy}
           saving={saveMutation.isPending}
           conflictMessage={linkConflictMessage}
           reloadingLatest={reloadingLatest}
@@ -704,11 +751,11 @@ export default function AiCenterPage() {
           conflictMessage={manageConflictMessage}
           reloadingLatest={reloadingLatest}
           onReloadLatest={() => void reloadLatestState("manage")}
-          onAddPlatform={handleAddPlatform}
-          onRenamePlatform={handleRenamePlatform}
-          onTogglePin={handleTogglePinPlatform}
-          onMovePlatform={handleMovePlatform}
-          onDeletePlatform={handleDeletePlatform}
+          onAddPlatform={(name) => runAddPlatform(getPlatformActionCtx(), name)}
+          onRenamePlatform={(id, name) => runRenamePlatform(getPlatformActionCtx(), id, name)}
+          onTogglePin={(id) => runTogglePinPlatform(getPlatformActionCtx(), id)}
+          onMovePlatform={(id, direction) => runMovePlatform(getPlatformActionCtx(), id, direction)}
+          onDeletePlatform={(id) => runDeletePlatform(getPlatformActionCtx(), id)}
         />
       </main>
     </>

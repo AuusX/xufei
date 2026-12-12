@@ -233,7 +233,7 @@ export function MobilePlatformBar({
           aria-label="切换平台或快捷筛选"
           value={activeView}
           onChange={(e) => onSelectView(e.target.value)}
-          className="h-10 w-full rounded-lg border border-input bg-card px-3 text-sm font-medium text-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="h-9 w-full rounded-lg border border-input bg-card px-2.5 text-sm font-medium text-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <optgroup label="总览与快捷筛选">
             <option value="all">全部账号（{counts.all}）</option>
@@ -258,10 +258,10 @@ export function MobilePlatformBar({
         type="button"
         variant="outline"
         size="sm"
-        className="h-10 shrink-0"
+        className="h-9 shrink-0 px-2.5 text-xs"
         onClick={onOpenManage}
       >
-        <Settings2 className="mr-1.5 h-4 w-4" />
+        <Settings2 className="mr-1 h-3.5 w-3.5" />
         管理平台
       </Button>
     </div>

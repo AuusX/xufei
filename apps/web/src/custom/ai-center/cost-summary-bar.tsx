@@ -39,27 +39,38 @@ function collectMissingCurrencies(summary: AccountsSummaryCost): string[] {
   return [...missing];
 }
 
-function MetricCard({
-  label,
+function SummaryCell({
+  mobileLabel,
+  desktopLabel,
   sublabel,
   result,
   accent,
 }: {
-  label: string;
-  sublabel: string;
+  mobileLabel: string;
+  desktopLabel: string;
+  sublabel?: string;
   result: AmountCalculationResult;
   accent?: "primary" | "emerald";
 }) {
   const formatted = renderAmount(result);
   return (
-    <div className="min-w-0 rounded-xl border bg-card px-3.5 py-2.5 shadow-xs">
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="truncate text-xs font-medium text-muted-foreground">{label}</span>
-        <span className="shrink-0 text-[11px] text-muted-foreground/80">{sublabel}</span>
+    <div className="min-w-0 px-2 py-2 sm:rounded-xl sm:border sm:bg-card sm:px-3.5 sm:py-2.5 sm:shadow-xs">
+      <div className="flex items-baseline justify-between gap-1.5">
+        <span className="truncate text-[11px] font-medium text-muted-foreground sm:hidden">
+          {mobileLabel}
+        </span>
+        <span className="hidden truncate text-xs font-medium text-muted-foreground sm:inline">
+          {desktopLabel}
+        </span>
+        {sublabel ? (
+          <span className="hidden shrink-0 text-[11px] text-muted-foreground/80 sm:inline">
+            {sublabel}
+          </span>
+        ) : null}
       </div>
       <div
         className={cn(
-          "mt-1 truncate text-lg font-semibold tracking-tight tabular-nums sm:text-xl",
+          "mt-0.5 truncate text-sm font-semibold tracking-tight tabular-nums sm:mt-1 sm:text-xl",
           formatted.missing
             ? "text-amber-600 dark:text-amber-400"
             : accent === "primary"
@@ -91,51 +102,68 @@ export function CostSummaryBar({
   const scopeReceivable = renderAmount(scopeSummary.receivableMonthlyCny);
   const scopePersonal = renderAmount(scopeSummary.personalMonthlyCny);
 
+  const hasExclusions = activeSummary.excludedInactiveCount > 0 || activeSummary.buyoutCount > 0;
+
   return (
-    <section aria-label="费用概览" className="space-y-2.5">
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-        <MetricCard
-          label={isFiltered ? "筛选有效月费" : `${scopeLabel} · 有效月费`}
+    <section aria-label="费用概览" className="space-y-1.5 sm:space-y-2">
+      <div className="grid grid-cols-3 divide-x rounded-xl border bg-card shadow-xs sm:gap-2.5 sm:divide-x-0 sm:border-0 sm:bg-transparent sm:shadow-none">
+        <SummaryCell
+          mobileLabel={isFiltered ? "筛选月费" : "有效月费"}
+          desktopLabel={isFiltered ? "筛选有效月费" : `${scopeLabel} · 有效月费`}
           sublabel={`${activeSummary.effectiveAccountCount} 个有效`}
           result={activeSummary.grossMonthlyCny}
         />
-        <MetricCard
-          label={isFiltered ? "筛选拼车月均应收" : `${scopeLabel} · 拼车月均应收`}
+        <SummaryCell
+          mobileLabel={isFiltered ? "筛选应收" : "拼车应收"}
+          desktopLabel={isFiltered ? "筛选拼车月均应收" : "拼车月均应收"}
           sublabel="预计应收"
           result={activeSummary.receivableMonthlyCny}
           accent="emerald"
         />
-        <MetricCard
-          label={isFiltered ? "筛选预计个人承担" : `${scopeLabel} · 预计个人承担`}
+        <SummaryCell
+          mobileLabel={isFiltered ? "筛选个人" : "个人承担"}
+          desktopLabel={isFiltered ? "筛选预计个人承担" : "预计个人承担"}
           sublabel="扣减应收后"
           result={activeSummary.personalMonthlyCny}
           accent="primary"
         />
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 rounded-lg border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <span className="font-medium text-foreground">
-            平台合计（{scopeLabel} · {scopeSummary.totalAccounts} 个）：
-          </span>
-          <span className="tabular-nums">月费 {scopeGross.text}</span>
-          <span className="tabular-nums">拼车月均应收 {scopeReceivable.text}</span>
-          <span className="tabular-nums font-medium text-foreground">预计个人承担 {scopePersonal.text}</span>
-        </div>
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          {isFiltered ? (
-            <span className="text-primary">
-              筛选后共 {filteredSummary.totalAccounts} 个账号（上方卡片为筛选后合计）
+      {isFiltered ? (
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg border bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground sm:px-3 sm:text-xs">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+            <span className="font-medium text-foreground">
+              {scopeLabel}合计（{scopeSummary.totalAccounts} 个）：
             </span>
-          ) : null}
+            <span className="tabular-nums">月费 {scopeGross.text}</span>
+            <span className="tabular-nums">应收 {scopeReceivable.text}</span>
+            <span className="tabular-nums font-medium text-foreground">
+              个人 {scopePersonal.text}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+            <span className="text-primary">筛选后 {filteredSummary.totalAccounts} 个</span>
+            {activeSummary.excludedInactiveCount > 0 ? (
+              <span>已排除 {activeSummary.excludedInactiveCount} 个过期/停用</span>
+            ) : null}
+            {activeSummary.buyoutCount > 0 ? (
+              <span>含 {activeSummary.buyoutCount} 个买断</span>
+            ) : null}
+          </div>
+        </div>
+      ) : hasExclusions ? (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-0.5 text-[11px] text-muted-foreground">
+          <span>
+            {scopeLabel}共 {scopeSummary.totalAccounts} 个，{activeSummary.effectiveAccountCount} 个有效
+          </span>
           {activeSummary.excludedInactiveCount > 0 ? (
-            <span>已排除 {activeSummary.excludedInactiveCount} 个过期/暂停/取消</span>
+            <span>已排除 {activeSummary.excludedInactiveCount} 个过期/停用</span>
           ) : null}
           {activeSummary.buyoutCount > 0 ? (
-            <span>含 {activeSummary.buyoutCount} 个一次性买断不计月费</span>
+            <span>含 {activeSummary.buyoutCount} 个买断不计月费</span>
           ) : null}
         </div>
-      </div>
+      ) : null}
 
       {missingCurrencies.length > 0 ? (
         <div

@@ -7,7 +7,7 @@
  * - 不管理额度或密码凭据。
  * - 409 冲突时保留当前草稿并提供显式「加载最新数据」按钮；保存中禁用按钮防双提交。
  */
-import { Loader2, RefreshCw, Save, X } from "lucide-react";
+import { Eye, Loader2, RefreshCw, Save, ShieldAlert, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -20,6 +20,7 @@ import {
   maskCardLast4,
   maskCardName,
   maskEmail,
+  maskPlanForPrivacy,
   type AiAccountView,
   type AiLinkDraft,
   type ResolvedField,
@@ -30,6 +31,7 @@ interface AccountEditFormProps {
   draft: AiLinkDraft;
   platforms: readonly AiPlatform[];
   privacyMode: boolean;
+  isDirty?: boolean;
   saving: boolean;
   conflictMessage: string | null;
   reloadingLatest: boolean;
@@ -37,6 +39,7 @@ interface AccountEditFormProps {
   onSave: () => void;
   onCancel: () => void;
   onReloadLatest: () => void;
+  onExitPrivacyMode?: () => void;
 }
 
 function formatAutoHint(
@@ -45,13 +48,14 @@ function formatAutoHint(
   kind: "email" | "cardName" | "cardLast4" | "plan",
 ): string {
   if (!field.value || field.source === "none") {
-    return "留空则不覆盖（暂无自动提取值）";
+    return "留空不覆盖（暂无自动值）";
   }
   const sourceLabel = FIELD_SOURCE_LABELS[field.source];
   if (privacyMode) {
     if (kind === "email") return `留空自动使用（${sourceLabel}）：${maskEmail(field.value)}`;
     if (kind === "cardName") return `留空自动使用（${sourceLabel}）：${maskCardName(field.value)}`;
     if (kind === "cardLast4") return `留空自动使用（${sourceLabel}）：${maskCardLast4(field.value)}`;
+    if (kind === "plan") return `留空自动使用（${sourceLabel}）：${maskPlanForPrivacy(field.value)}`;
   }
   return `留空自动使用（${sourceLabel}）：${field.value}`;
 }
@@ -61,6 +65,7 @@ export function AccountEditForm({
   draft,
   platforms,
   privacyMode,
+  isDirty = false,
   saving,
   conflictMessage,
   reloadingLatest,
@@ -68,8 +73,42 @@ export function AccountEditForm({
   onSave,
   onCancel,
   onReloadLatest,
+  onExitPrivacyMode,
 }: AccountEditFormProps) {
   const { autoPreview } = account;
+
+  if (privacyMode) {
+    return (
+      <div
+        role="status"
+        className="space-y-3 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-xs sm:p-4"
+      >
+        <div className="flex items-start gap-2 text-amber-800 dark:text-amber-200">
+          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="space-y-1">
+            <p className="font-medium">隐私模式已隐藏编辑表单</p>
+            <p className="text-muted-foreground">
+              {isDirty
+                ? "未保存的修改草稿已暂存，不会丢失；退出隐私模式后可继续编辑并保存。"
+                : "为避免暴露手动覆盖值与登录信息，隐私模式下暂停明文编辑。"}
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {onExitPrivacyMode ? (
+            <Button type="button" size="sm" variant="outline" onClick={onExitPrivacyMode}>
+              <Eye className="mr-1.5 h-3.5 w-3.5" />
+              退出隐私并继续编辑
+            </Button>
+          ) : null}
+          <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={onCancel}>
+            <X className="mr-1 h-3.5 w-3.5" />
+            {isDirty ? "放弃草稿" : "关闭编辑"}
+          </Button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <form
@@ -77,13 +116,20 @@ export function AccountEditForm({
         e.preventDefault();
         onSave();
       }}
-      className="space-y-4 rounded-xl border bg-background p-3.5 sm:p-4"
+      className="space-y-3.5 rounded-xl border bg-background p-3.5 sm:p-4"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5">
-        <div>
-          <h3 className="text-sm font-semibold">编辑账号明细</h3>
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold">编辑账号明细</h3>
+            {isDirty ? (
+              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                有未保存修改
+              </span>
+            ) : null}
+          </div>
           <p className="text-xs text-muted-foreground">
-            可选覆盖字段留空即实时跟随拼车/订阅自动值；仅保存 AI 中心元数据，不修改原订阅。
+            留空项自动跟随拼车与订阅，保存仅更新 AI 中心记录。
           </p>
         </div>
         <div className="flex items-center gap-2">

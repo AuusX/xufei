@@ -8,16 +8,26 @@ import {
   computeAccountsSummaryCost,
   deleteEmptyPlatformItem,
   filterAiAccounts,
+  formatCardSourceSummary,
   getMaskedSubscriptionTitle,
   getSafeHttpUrl,
+  isAiLinkDraftDirty,
   maskCardLast4,
   maskCardName,
+  maskCarpoolPlanName,
   maskEmail,
+  maskLoginMethodForPrivacy,
+  maskPaymentMethodForPrivacy,
+  maskPlanForPrivacy,
+  maskUsageForPrivacy,
   movePlatformItem,
   readLastSelectedView,
   renamePlatformItem,
+  resolveAccountPrimaryDisplay,
   resolveAiAccountView,
+  resolveAutoExtractedPreview,
   sortAiAccounts,
+  toAiLinkDraft,
   togglePinPlatformItem,
   validateAndBuildAiLink,
   writeLastSelectedView,
@@ -396,5 +406,107 @@ describe("ai-center-model domain logic", () => {
     expect(readLastSelectedView("user-a")).toBe("claude");
     expect(readLastSelectedView("user-b")).toBe("gemini");
     expect(readLastSelectedView(null)).toBeNull();
+  });
+
+  it("prefers real email hints over non-email carpool account nicknames and reports mixed card sources accurately", () => {
+    const nicknameCarpoolSub = makeSub({
+      id: "sub_nick",
+      account: "团队主号01",
+      cardLast4: "0852",
+      hints: {
+        email: "real.owner@example.invalid",
+        cardName: "汇丰银行",
+        cardLast4: "9999",
+        platformId: "claude",
+        plan: "Pro",
+      },
+    });
+    const preview = resolveAutoExtractedPreview(nicknameCarpoolSub);
+    expect(preview.email).toEqual({ value: "real.owner@example.invalid", source: "hints" });
+    expect(preview.cardName).toEqual({ value: "汇丰银行", source: "hints" });
+    expect(preview.cardLast4).toEqual({ value: "0852", source: "carpool" });
+    expect(formatCardSourceSummary(preview.cardName, preview.cardLast4)).toBe(
+      "卡名订阅提取 · 尾号拼车实时",
+    );
+
+    // 拼车 account 本身内嵌邮箱时提取邮箱并保留拼车来源
+    const embeddedEmailSub = makeSub({
+      account: "主号 (carpool.live@example.invalid)",
+      hints: { email: "fallback@example.invalid", cardName: null, cardLast4: null, platformId: null, plan: null },
+    });
+    expect(resolveAutoExtractedPreview(embeddedEmailSub).email).toEqual({
+      value: "carpool.live@example.invalid",
+      source: "carpool",
+    });
+
+    // 无真实 email hints 时回退保留非邮箱拼车账号名
+    const noEmailHintSub = makeSub({
+      account: "仅代号账号",
+      hints: { email: null, cardName: "中信银行", cardLast4: "6628", platformId: null, plan: null },
+    });
+    const noEmailPreview = resolveAutoExtractedPreview(noEmailHintSub);
+    expect(noEmailPreview.email).toEqual({ value: "仅代号账号", source: "carpool" });
+    expect(formatCardSourceSummary(noEmailPreview.cardName, noEmailPreview.cardLast4)).toBe(
+      "订阅提取",
+    );
+  });
+
+  it("prioritizes effective email or manual alias over redundant product names without duplicating email", () => {
+    const redundantSub = makeSub({
+      id: "sub_redundant",
+      name: "Claude Pro lab115@example.invalid",
+      hints: { email: "lab115@example.invalid", cardName: null, cardLast4: null, platformId: "claude", plan: "Pro" },
+    });
+    const redundantView = resolveAiAccountView(
+      { subscriptionId: redundantSub.id, platformId: "claude" },
+      redundantSub,
+      DEFAULT_PLATFORMS[0],
+      TODAY,
+    );
+    expect(resolveAccountPrimaryDisplay(redundantView)).toEqual({
+      title: "lab115@example.invalid",
+      duplicateEmailInTitle: true,
+    });
+
+    const productOnlySub = makeSub({
+      id: "sub_prod_only",
+      name: "Claude Pro",
+      hints: { email: "dev@example.invalid", cardName: null, cardLast4: null, platformId: "claude", plan: "Pro" },
+    });
+    const productOnlyView = resolveAiAccountView(
+      { subscriptionId: productOnlySub.id, platformId: "claude" },
+      productOnlySub,
+      DEFAULT_PLATFORMS[0],
+      TODAY,
+    );
+    expect(resolveAccountPrimaryDisplay(productOnlyView)).toEqual({
+      title: "dev@example.invalid",
+      duplicateEmailInTitle: true,
+    });
+
+    const manualAliasView = resolveAiAccountView(
+      { subscriptionId: productOnlySub.id, platformId: "claude", alias: "主力开发号" },
+      productOnlySub,
+      DEFAULT_PLATFORMS[0],
+      TODAY,
+    );
+    expect(resolveAccountPrimaryDisplay(manualAliasView)).toEqual({
+      title: "主力开发号",
+      duplicateEmailInTitle: false,
+    });
+  });
+
+  it("masks custom plans, login methods, payment methods, usage, and carpool plan names in privacy mode", () => {
+    expect(maskPlanForPrivacy("Max 20x")).toBe("Max 20x");
+    expect(maskPlanForPrivacy("张三私享版")).toBe("套餐已隐藏");
+    expect(getMaskedSubscriptionTitle("Claude", "张三私享版", 2)).toBe("Claude #2");
+    expect(maskLoginMethodForPrivacy("Google (alice@example.invalid)")).toBe("已隐藏");
+    expect(maskPaymentMethodForPrivacy("招商银行信用卡 尾号 8821")).toBe("已隐藏");
+    expect(maskUsageForPrivacy("给李四共用")).toBe("已隐藏");
+    expect(maskCarpoolPlanName(0)).toBe("拼车计划 #1");
+
+    const base = toAiLinkDraft({ subscriptionId: "s1", platformId: "claude", alias: "A" });
+    expect(isAiLinkDraftDirty(base, { ...base })).toBe(false);
+    expect(isAiLinkDraftDirty({ ...base, alias: "B" }, base)).toBe(true);
   });
 });

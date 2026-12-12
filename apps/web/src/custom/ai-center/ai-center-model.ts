@@ -188,7 +188,27 @@ export function computeEffectiveStatus(
   );
 }
 
-/** 隐私脱敏函数：隐私模式下严禁泄露邮箱、卡名、尾号或可能含隐私的原始订阅名。 */
+const EMAIL_EXACT_RE =
+  /^[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}$/;
+const EMAIL_EXTRACT_RE =
+  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}(?![A-Za-z])/;
+const SAFE_GENERIC_PLAN_RE =
+  /^(?:AI\s+)?(?:Pro|Plus|Max(?:\s*\d+x)?|Team|Ultra|Advanced|Enterprise|Business|Go|Zen|Black|API|Free|Starter|Basic|Standard|Individual|Personal|Family|Student|Hobby)$/i;
+
+export function isEmailAddress(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= 254 && EMAIL_EXACT_RE.test(trimmed);
+}
+
+function extractEmailFromText(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed || !trimmed.includes("@")) return null;
+  if (isEmailAddress(trimmed)) return trimmed;
+  const matched = EMAIL_EXTRACT_RE.exec(trimmed)?.[0]?.trim() ?? "";
+  return matched && matched.length <= 254 ? matched : null;
+}
+
+/** 隐私脱敏函数：隐私模式下严禁泄露邮箱、卡名、尾号、登录/支付方式、备注、计划名或原始订阅名。 */
 export function maskEmail(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return "";
@@ -213,13 +233,41 @@ export function maskRawTextForPrivacy(value: string): string {
     .replace(/\b\d{4,}\b/g, "••••");
 }
 
+export function isSafeGenericPlanLabel(plan: string): boolean {
+  const trimmed = plan.trim();
+  return trimmed.length > 0 && SAFE_GENERIC_PLAN_RE.test(trimmed);
+}
+
+export function maskPlanForPrivacy(plan: string): string {
+  const trimmed = plan.trim();
+  if (!trimmed) return "";
+  return isSafeGenericPlanLabel(trimmed) ? trimmed : "套餐已隐藏";
+}
+
+export function maskLoginMethodForPrivacy(value: string): string {
+  return value.trim() ? "已隐藏" : "";
+}
+
+export function maskPaymentMethodForPrivacy(value: string | null | undefined): string {
+  return value?.trim() ? "已隐藏" : "";
+}
+
+export function maskUsageForPrivacy(value: string): string {
+  return value.trim() ? "已隐藏" : "";
+}
+
+export function maskCarpoolPlanName(index: number): string {
+  return `拼车计划 #${index + 1}`;
+}
+
 export function getMaskedSubscriptionTitle(
   platformName: string,
   plan: string,
   fallbackIndex?: number,
 ): string {
-  const suffix = plan.trim()
-    ? ` · ${maskRawTextForPrivacy(plan)}`
+  const safePlan = isSafeGenericPlanLabel(plan) ? plan.trim() : "";
+  const suffix = safePlan
+    ? ` · ${safePlan}`
     : fallbackIndex
       ? ` #${fallbackIndex}`
       : " 账号";
@@ -228,6 +276,20 @@ export function getMaskedSubscriptionTitle(
 
 export function maskMemberName(index: number): string {
   return `成员 #${index + 1}`;
+}
+
+/** 精确标注卡名与尾号各自的数据来源，避免混源时统一误写成单一来源。 */
+export function formatCardSourceSummary(
+  cardName: ResolvedField,
+  cardLast4: ResolvedField,
+): string {
+  const hasName = cardName.source !== "none" && Boolean(cardName.value);
+  const hasLast4 = cardLast4.source !== "none" && Boolean(cardLast4.value);
+  if (!hasName && !hasLast4) return FIELD_SOURCE_LABELS.none;
+  if (hasName && !hasLast4) return FIELD_SOURCE_LABELS[cardName.source];
+  if (!hasName && hasLast4) return FIELD_SOURCE_LABELS[cardLast4.source];
+  if (cardName.source === cardLast4.source) return FIELD_SOURCE_LABELS[cardName.source];
+  return `卡名${FIELD_SOURCE_LABELS[cardName.source]} · 尾号${FIELD_SOURCE_LABELS[cardLast4.source]}`;
 }
 
 export interface AutoExtractedPreview {
@@ -244,12 +306,19 @@ export function resolveAutoExtractedPreview(
   validPlatformIds?: ReadonlySet<string>,
 ): AutoExtractedPreview {
   const carpoolAccount = sub.account?.trim() ?? "";
+  const carpoolEmail = extractEmailFromText(carpoolAccount);
   const hintEmail = sub.hints.email?.trim() ?? "";
-  const email: ResolvedField = carpoolAccount
-    ? { value: carpoolAccount, source: "carpool" }
-    : hintEmail
-      ? { value: hintEmail, source: "hints" }
-      : { value: "", source: "none" };
+  const hintRealEmail = extractEmailFromText(hintEmail);
+  // 拼车账号名可能只是代号而非邮箱：优先真实邮箱（拼车内嵌邮箱 > 服务端 email hints > 其他非空值）。
+  const email: ResolvedField = carpoolEmail
+    ? { value: carpoolEmail, source: "carpool" }
+    : hintRealEmail
+      ? { value: hintRealEmail, source: "hints" }
+      : hintEmail
+        ? { value: hintEmail, source: "hints" }
+        : carpoolAccount
+          ? { value: carpoolAccount, source: "carpool" }
+          : { value: "", source: "none" };
 
   const hintCardName = sub.hints.cardName?.trim() ?? "";
   const cardName: ResolvedField = hintCardName
@@ -258,11 +327,15 @@ export function resolveAutoExtractedPreview(
 
   const carpoolLast4 = sub.cardLast4?.trim() ?? "";
   const hintLast4 = sub.hints.cardLast4?.trim() ?? "";
-  const cardLast4: ResolvedField = carpoolLast4
+  const cardLast4: ResolvedField = /^\d{4}$/.test(carpoolLast4)
     ? { value: carpoolLast4, source: "carpool" }
-    : hintLast4
+    : /^\d{4}$/.test(hintLast4)
       ? { value: hintLast4, source: "hints" }
-      : { value: "", source: "none" };
+      : carpoolLast4
+        ? { value: carpoolLast4, source: "carpool" }
+        : hintLast4
+          ? { value: hintLast4, source: "hints" }
+          : { value: "", source: "none" };
 
   const hintPlan = sub.hints.plan?.trim() ?? "";
   const plan: ResolvedField = hintPlan
@@ -431,6 +504,58 @@ export function sortAiAccounts(accounts: readonly AiAccountView[]): AiAccountVie
 
     return a.subscriptionId.localeCompare(b.subscriptionId);
   });
+}
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isRedundantProductTitle(
+  rawTitle: string,
+  platformName: string,
+  planName: string,
+  email: string,
+): boolean {
+  let remaining = rawTitle.trim();
+  if (!remaining) return true;
+  const tokens = [email, platformName, planName]
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  for (const token of tokens) {
+    remaining = remaining.replace(new RegExp(escapeRegexLiteral(token), "gi"), " ");
+  }
+  remaining = remaining.replace(/[\s\-–—·•:：/|()（）[\]]+/g, "");
+  return remaining.length === 0;
+}
+
+/**
+ * 决定账号卡片首行主标题：
+ * - 手动别名最优先；
+ * - 未设手动别名且原始订阅名只是重复的「平台/套餐/邮箱」组合时，优先展示邮箱并避免次行重复。
+ */
+export function resolveAccountPrimaryDisplay(account: AiAccountView): {
+  title: string;
+  duplicateEmailInTitle: boolean;
+} {
+  const email = account.email.value.trim();
+  const alias = account.alias.value.trim();
+  if (account.alias.source === "manual" && alias) {
+    return {
+      title: alias,
+      duplicateEmailInTitle: Boolean(email) && alias.toLowerCase() === email.toLowerCase(),
+    };
+  }
+  if (
+    email &&
+    isRedundantProductTitle(alias, account.platformName, account.plan.value, email)
+  ) {
+    return { title: email, duplicateEmailInTitle: true };
+  }
+  return {
+    title: alias || email || account.platformName,
+    duplicateEmailInTitle: Boolean(email) && alias.toLowerCase() === email.toLowerCase(),
+  };
 }
 
 export function filterAccountsByView(

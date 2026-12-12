@@ -55,6 +55,20 @@ export function toAiLinkDraft(link: AiLink): AiLinkDraft {
   };
 }
 
+export function isAiLinkDraftDirty(draft: AiLinkDraft, baseline: AiLinkDraft): boolean {
+  return (
+    draft.platformId !== baseline.platformId ||
+    draft.accountStatus !== baseline.accountStatus ||
+    draft.alias !== baseline.alias ||
+    draft.email !== baseline.email ||
+    draft.cardName !== baseline.cardName ||
+    draft.cardLast4 !== baseline.cardLast4 ||
+    draft.plan !== baseline.plan ||
+    draft.loginMethod !== baseline.loginMethod ||
+    draft.usage !== baseline.usage
+  );
+}
+
 export function validateAndBuildAiLink(
   draft: AiLinkDraft,
   validPlatformIds: ReadonlySet<string>,

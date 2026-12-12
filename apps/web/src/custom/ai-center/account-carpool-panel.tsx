@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import {
   formatMemberShareText,
   getMemberExpiryState,
+  maskCarpoolPlanName,
   maskMemberName,
   type AiAccountView,
 } from "./ai-center-model";
@@ -55,17 +56,28 @@ export function AccountCarpoolPanel({
 
         {sub.plans.length > 0 ? (
           <div className="flex flex-wrap items-center gap-1.5">
-            {sub.plans.map((plan) => (
-              <Link
-                key={plan.id}
-                href={`/carpool?planId=${encodeURIComponent(plan.id)}&subscriptionId=${encodeURIComponent(sub.id)}`}
-                className="inline-flex items-center gap-1 rounded-md border border-primary/25 bg-primary/8 px-2 py-0.5 text-xs font-medium text-primary transition hover:bg-primary/15"
-              >
-                <span>拼车计划：{plan.name}</span>
-                <ExternalLink className="h-3 w-3" />
-              </Link>
-            ))}
+            {sub.plans.map((plan, planIdx) =>
+              privacyMode ? (
+                <span
+                  key={plan.id}
+                  className="inline-flex items-center gap-1 rounded-md border bg-muted/50 px-2 py-0.5 text-xs font-medium text-muted-foreground"
+                >
+                  <span>{maskCarpoolPlanName(planIdx)}</span>
+                </span>
+              ) : (
+                <Link
+                  key={plan.id}
+                  href={`/carpool?planId=${encodeURIComponent(plan.id)}&subscriptionId=${encodeURIComponent(sub.id)}`}
+                  className="inline-flex items-center gap-1 rounded-md border border-primary/25 bg-primary/8 px-2 py-0.5 text-xs font-medium text-primary transition hover:bg-primary/15"
+                >
+                  <span>拼车计划：{plan.name}</span>
+                  <ExternalLink className="h-3 w-3" />
+                </Link>
+              ),
+            )}
           </div>
+        ) : privacyMode ? (
+          <span className="text-xs text-muted-foreground">隐私模式已暂停跳转</span>
         ) : (
           <Link
             href="/carpool"
@@ -86,7 +98,7 @@ export function AccountCarpoolPanel({
         <p className="text-xs text-muted-foreground">未加入拼车计划，当前按自用账号核算。</p>
       ) : !sub.enabled ? (
         <p className="text-xs text-muted-foreground">
-          已加入拼车计划，但该订阅未开启拼车分摊（enabled=false），当前按自用账号核算。
+          已加入拼车计划，但未开启分摊，当前按自用账号核算。
         </p>
       ) : sub.members.length === 0 ? (
         <p className="text-xs text-muted-foreground">已开启拼车但暂无车友（空车）。</p>
