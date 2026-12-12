@@ -7,9 +7,15 @@
 二次开发的第一原则是**不改上游核心文件**，尽量用 `apps/worker/src/custom/`、`apps/web/src/custom/`
 这类独立目录 + wrapper/adapter 接入（见 `docs/CUSTOMIZATION.md`）。
 
-但有少数改动无法避免碰核心文件 —— 典型是**前端注册一个新栏目**：
-React 路由表 `apps/web/src/App.tsx` 和导航栏 `apps/web/src/components/header.tsx` 必须知道新页面。
-这类改动被做成**最小补丁**放在这里。
+但有少数改动无法避免碰核心文件（例如前端路由与导航注册、Worker 路由挂载与 Cron 预算接入、以及自定义目录的守卫豁免）。这类改动被做成**最小补丁**集中存放在这里。
+
+## 当前补丁清单
+
+| 补丁文件 | 涉及核心文件 | 作用 |
+|---|---|---|
+| `0001-register-carpool-nav.patch` | `apps/web/src/App.tsx`、`apps/web/src/components/header.tsx` | 注册 `/carpool` 懒加载路由与导航栏入口 |
+| `0002-mount-carpool-routes.patch` | `apps/worker/src/cron.ts`、`apps/worker/src/index.ts` | 在 `index.ts` 挂载 `/api/custom/carpool/*`、纳入同源 CSRF 校验并从 `workerProductRouteManifest` 排除；在 `cron.ts` 的 `runCronTick` 共享同一 `CronBudget` 接入拼车定时提醒、奇偶分钟轮转、限量孤儿行清理与全 tick `cron_tick_resources` 统计 |
+| `0003-exempt-custom-dir-from-product-ui-guards.patch` | `apps/web/scripts/check-form-field-layout.mjs`、`scripts/check-i18n-catalogs.mjs` | 将 `apps/web/src/custom/` 豁免于产品表单布局与 Lingui catalog 守卫 |
 
 ## 同步时如何工作
 
@@ -28,14 +34,20 @@ done
 
 ## 如何生成 / 更新补丁
 
-在核心文件上做完最小改动后：
+在核心文件上做完最小改动后，按补丁对应的**完整核心文件集合**生成：
 
 ```bash
-# 针对被改的核心文件生成补丁（示例：前端注册栏目）
+# 0001：前端路由与导航注册
 git diff -- apps/web/src/App.tsx apps/web/src/components/header.tsx > patches/0001-register-carpool-nav.patch
+
+# 0002：Worker 路由挂载与 Cron 预算接入（务必同时包含 cron.ts 与 index.ts）
+git diff -- apps/worker/src/cron.ts apps/worker/src/index.ts > patches/0002-mount-carpool-routes.patch
+
+# 0003：custom 目录 UI / i18n 守卫豁免
+git diff -- apps/web/scripts/check-form-field-layout.mjs scripts/check-i18n-catalogs.mjs > patches/0003-exempt-custom-dir-from-product-ui-guards.patch
 ```
 
-> 注意：补丁只应包含**核心文件**的改动；自定义目录里的文件靠 `.upstream-sync-keep` 保留，不要进补丁。
+> 注意：补丁只应包含**核心文件**的改动；`apps/worker/src/custom/`、`apps/web/src/custom/` 等自定义目录里的文件靠 `.upstream-sync-keep` 保留，不要进补丁。
 
 ## 排查补丁冲突
 
@@ -46,7 +58,9 @@ git fetch --no-tags upstream v0.3.40
 UPSTREAM_COMMIT="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
 # 核对 UPSTREAM_COMMIT 与预期版本 SHA 一致后镜像（保留 .upstream-sync-keep 中全部路径）：
 git restore --source "${UPSTREAM_COMMIT}" --staged --worktree -- ':/' ':(exclude).upstream-sync-keep' ':(exclude)apps/web/src/custom' # ……其余 exclude
-git apply --3way patches/0001-register-carpool-nav.patch   # 看冲突在哪
-# 手工改好核心文件后，基于目标上游版本重新生成补丁覆盖旧的：
-git diff "${UPSTREAM_COMMIT}" -- apps/web/src/App.tsx apps/web/src/components/header.tsx > patches/0001-register-carpool-nav.patch
+for p in patches/*.patch; do git apply --3way "$p"; done   # 按序定位冲突补丁
+# 手工改好核心文件后，基于目标上游版本重新生成对应补丁（例如 0002 必须包含 cron.ts 和 index.ts）：
+git diff "${UPSTREAM_COMMIT}" -- apps/worker/src/cron.ts apps/worker/src/index.ts > patches/0002-mount-carpool-routes.patch
 ```
+
+更新补丁后，合并到 `main` 前务必完成本地验收（`pnpm check:file-lines`、`pnpm check:route-parity`、`pnpm check:cloudflare`、`pnpm check:deploy`）；若目标上游包含 `_exclusive_` 排他迁移，请先阅读 `docs/CUSTOMIZATION.md` 第 8 节的完整 D1 SQL 导出与禁止单独回退 Worker 要求。
