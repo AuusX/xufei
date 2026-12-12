@@ -484,6 +484,28 @@ async function assertExpandedCarpoolSummary(row: Locator, fixture: SyntheticFixt
   await expect(row).not.toContainText("member.secret@example.invalid");
 }
 
+async function assertCarpoolDeepLinkEditorAndTarget(page: Page, row: Locator, fixture: SyntheticFixture): Promise<void> {
+  await row.getByRole("link", { name: `拼车计划：${fixture.planName}` }).click();
+  await expect(page).toHaveURL(/\/carpool$/);
+  const editorDialog = page.getByRole("dialog", { name: `管理拼车 · ${fixture.chatgptSub.name}` });
+  await expect(editorDialog).toBeVisible();
+  await expect(editorDialog.getByPlaceholder("例如：共享的 GPT 账号 / 登录邮箱", { exact: true })).toHaveValue(fixture.chatgptSub.email);
+  await expect(editorDialog.getByPlaceholder("如 1234", { exact: true })).toHaveValue(fixture.chatgptSub.cardLast4);
+  await expect(editorDialog.getByPlaceholder("车友", { exact: true })).toHaveValue(fixture.chatgptSub.memberName);
+  await expect(editorDialog.getByPlaceholder("微信号", { exact: true })).toHaveValue("wx_hidden_secret");
+  await expect(editorDialog.getByPlaceholder("邮箱", { exact: true })).toHaveValue("member.secret@example.invalid");
+  await expect(editorDialog.getByPlaceholder("¥ 0.00", { exact: true })).toHaveValue("40");
+
+  await editorDialog.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(editorDialog).toBeHidden();
+  await expect(page.getByRole("heading", { name: fixture.planName, exact: true })).toBeVisible();
+  await expect(page.getByRole("status")).toContainText(`已定位到目标车辆：${fixture.chatgptSub.name}`);
+  const targetCar = page.getByRole("button", { name: new RegExp(fixture.chatgptSub.name) }).first();
+  await expect(targetCar).toBeVisible();
+  await expect(targetCar).toHaveAttribute("data-deep-link-target", "true");
+  await expect(targetCar).toContainText(fixture.chatgptSub.memberName);
+}
+
 async function assertPrivacyModeMasking(page: Page, fixture: SyntheticFixture): Promise<void> {
   await page.getByRole("button", { name: "隐私隐藏" }).click();
   await expect(page.getByRole("button", { name: "显示明文" })).toHaveAttribute("aria-pressed", "true");
@@ -494,13 +516,15 @@ async function assertPrivacyModeMasking(page: Page, fixture: SyntheticFixture): 
     fixture.geminiSub.email,
     fixture.claudeSub.cardName,
     fixture.claudeSub.cardLast4,
+    fixture.geminiSub.cardName,
     fixture.geminiSub.cardLast4,
     fixture.chatgptSub.memberName,
     fixture.chatgptSub.name,
+    fixture.planName,
   ]) {
     expect(mainText).not.toContain(secret);
   }
-  for (const masked of ["卡名已隐藏", "••••", "成员 #1", "隐私模式已隐藏原始订阅名"]) {
+  for (const masked of ["卡名已隐藏", "••••", "成员 #1", "隐私模式已隐藏原始订阅名", "拼车计划 #1", "已隐藏"]) {
     expect(mainText).toContain(masked);
   }
 }
@@ -617,10 +641,7 @@ test.describe("ai-center desktop (isolated local cloudflare)", () => {
       await gptRow.getByRole("button", { name: "展开明细" }).click();
       await assertExpandedCarpoolSummary(gptRow, fixture);
 
-      await gptRow.getByRole("link", { name: `拼车计划：${fixture.planName}` }).click();
-      await expect(page).toHaveURL(/\/carpool$/);
-      await expect(page.getByRole("heading", { name: fixture.planName, exact: true })).toBeVisible();
-      await expect(page.getByRole("button", { name: new RegExp(fixture.chatgptSub.name) }).first()).toBeVisible();
+      await assertCarpoolDeepLinkEditorAndTarget(page, gptRow, fixture);
 
       await desktopNav.click();
       await expect(page).toHaveURL(/\/ai-center$/);
