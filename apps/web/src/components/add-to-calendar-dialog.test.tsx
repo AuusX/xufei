@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertDateOnly } from "@/lib/time/date-only";
 import type { Subscription } from "@/types/subscription";
-import { AddToCalendarDialog } from "./add-to-calendar-dialog";
+import { AddToCalendarDialog, preloadAddToCalendarDialog } from "./add-to-calendar-dialog";
 
 type AppToast = (typeof import("@/components/ui/sonner"))["toast"];
 
@@ -234,13 +234,13 @@ describe("AddToCalendarDialog", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders without crypto.randomUUID", () => {
+  it("renders without crypto.randomUUID", async () => {
     withoutRandomUUID(() => {
       renderDialog();
     });
 
     expect(screen.getByRole("dialog", { name: "添加到日历" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "下载 ICS 文件" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "下载 ICS 文件" })).toBeInTheDocument();
   });
 
   it("uses a fixed desktop frame and focuses the static title first", () => {
@@ -277,7 +277,8 @@ describe("AddToCalendarDialog", () => {
     expect(scrollRegions[0]?.parentElement).toBe(drawer);
   });
 
-  it("keeps one dialog shell while detail data replaces the loading state", () => {
+  it("keeps one dialog shell while detail data replaces the loading state", async () => {
+    await preloadAddToCalendarDialog();
     const onOpenChange = vi.fn();
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const { rerender } = render(
@@ -325,7 +326,7 @@ describe("AddToCalendarDialog", () => {
     mocks.getCalendarFeed.mockReturnValueOnce(feedStatus.promise);
     renderDialog();
 
-    expect(screen.getByTestId("subscription-calendar-feed-status-loading")).toBeInTheDocument();
+    expect(await screen.findByTestId("subscription-calendar-feed-status-loading")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "生成订阅链接" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "在系统日历中订阅" })).not.toBeInTheDocument();
     expect(screen.queryByText("正在生成订阅链接...")).not.toBeInTheDocument();
@@ -577,7 +578,7 @@ describe("AddToCalendarDialog", () => {
     }
   });
 
-  it("renders fixed-term one-time subscriptions as expiry events", () => {
+  it("renders fixed-term one-time subscriptions as expiry events", async () => {
     const fixedTerm: Subscription = {
       ...subscription,
       billingCycle: "one-time",
@@ -593,7 +594,7 @@ describe("AddToCalendarDialog", () => {
 
     expect(screen.getByRole("dialog", { name: "添加到期日历" })).toBeInTheDocument();
     expect(screen.getByText("为「Fastmail」选择持续同步，或单次添加这次服务到期。")).toBeInTheDocument();
-    expect(screen.getByText("2026年6月15日")).toBeInTheDocument();
+    expect(await screen.findByText("2026年6月15日")).toBeInTheDocument();
   });
 
   it("downloads one-off ICS through the authenticated calendar service", async () => {
@@ -601,7 +602,7 @@ describe("AddToCalendarDialog", () => {
     mocks.downloadSubscriptionIcs.mockResolvedValueOnce(icsBlob);
 
     renderDialog();
-    fireEvent.click(screen.getByRole("button", { name: "下载 ICS 文件" }));
+    fireEvent.click(await screen.findByRole("button", { name: "下载 ICS 文件" }));
 
     await waitFor(() => expect(mocks.downloadSubscriptionIcs).toHaveBeenCalledWith("sub-1"));
     expect(mocks.downloadFile).toHaveBeenCalledWith(icsBlob, "renewlet-sub-1.ics");
@@ -612,7 +613,7 @@ describe("AddToCalendarDialog", () => {
     mocks.downloadSubscriptionIcs.mockRejectedValueOnce(new Error("download failed"));
 
     renderDialog();
-    fireEvent.click(screen.getByRole("button", { name: "下载 ICS 文件" }));
+    fireEvent.click(await screen.findByRole("button", { name: "下载 ICS 文件" }));
 
     await waitFor(() => expect(mocks.toastError).toHaveBeenCalledWith("ICS 文件生成失败"));
     expect(mocks.downloadFile).not.toHaveBeenCalled();

@@ -253,7 +253,7 @@ describe("SubscriptionCalendar dialogs", () => {
 
     expect(screen.getByRole("dialog", { name: "添加到日历" })).toBeInTheDocument();
     expect(screen.getByText("为「Fastmail」选择持续同步，或单次添加到日历。")).toBeInTheDocument();
-    const generateButton = screen.getByRole("button", { name: "生成订阅链接" });
+    const generateButton = await screen.findByRole("button", { name: "生成订阅链接" });
     expect(generateButton).toHaveClass("bg-primary");
     expect(screen.queryByRole("link", { name: "打开系统日历" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "下载 ICS 文件" })).toHaveClass("border");

@@ -173,7 +173,7 @@ describe("SystemUpdateDialog", () => {
     await user.click(screen.getByRole("button", { name: "打开系统更新" }));
     expect(await screen.findByText("当前版本")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "重新检查" }));
+    await user.click(await screen.findByRole("button", { name: "重新检查" }));
 
     await waitFor(() => expect(mocks.apiFetch).toHaveBeenCalledWith(expect.stringContaining("force=true"), expect.anything(), expect.anything()));
   });

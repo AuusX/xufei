@@ -1,6 +1,6 @@
 // Header 测试守住全局导航、会话菜单和新增订阅入口，避免路由重排时破坏主要工作流入口。
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
 import { MemoryRouter } from "react-router";
@@ -205,7 +205,7 @@ describe("Header system version entry", () => {
 
     expect(screen.getByText("可更新到 v1.1.0")).toBeInTheDocument();
     expect(screen.getByText("当前版本")).toBeInTheDocument();
-    expect(mocks.useSystemUpdateStatus).toHaveBeenLastCalledWith(true, false);
+    await waitFor(() => expect(mocks.useSystemUpdateStatus).toHaveBeenLastCalledWith(true, false));
   });
 
   it("shows the version badge for non-admin users without update actions", async () => {
