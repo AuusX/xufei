@@ -124,9 +124,25 @@ const BRAND_NEAR_LAST4_RE = new RegExp(
 );
 const STANDALONE_4_DIGITS_RE = /(?<![0-9A-Za-z])(\d{4})(?![0-9A-Za-z])/g;
 
+const CHATGPT_PRO_AMOUNT_TRAILING_GUARD =
+  "(?![a-z0-9×%％]|\\.\\d|-\\d|\\s*(?:元|块|人民币|cny|rmb|eur|gbp|jpy|hkd|twd|人|天|日|周|年|次|个|号|位|席|车))";
+
 const PLAN_RULES: ReadonlyArray<readonly [label: string, pattern: RegExp, requiredPlatform?: string]> = [
-  ["Max 20x", /(?<![a-z0-9])max\s*20x(?![a-z0-9])/i],
-  ["Max 5x", /(?<![a-z0-9])max\s*5x(?![a-z0-9])/i],
+  // 细粒度档位优先于粗略 Max / Ultra / Pro / Plus，避免随机数字被误认作档位。
+  ["Max 20x", /(?<![a-z0-9])max(?:\s*[-–—]?\s*)20\s*[x×](?![a-z0-9])/i],
+  ["Max 5x", /(?<![a-z0-9])max(?:\s*[-–—]?\s*)5\s*[x×](?![a-z0-9])/i],
+  ["Ultra 20x", /(?<![a-z0-9])(?:ai\s+)?ultra(?:\s*[-–—]?\s*)20\s*[x×](?![a-z0-9])/i],
+  ["Ultra 5x", /(?<![a-z0-9])(?:ai\s+)?ultra(?:\s*[-–—]?\s*)5\s*[x×](?![a-z0-9])/i],
+  ["Pro 20x", /(?<![a-z0-9])pro(?:\s*[-–—]?\s*)20\s*[x×](?![a-z0-9])/i],
+  ["Pro 5x", /(?<![a-z0-9])pro(?:\s*[-–—]?\s*)5\s*[x×](?![a-z0-9])/i],
+  ["Pro 500", new RegExp(`(?<![a-z0-9])pro(?:\\s*[-–—]?\\s*\\$?)500${CHATGPT_PRO_AMOUNT_TRAILING_GUARD}`, "i"), "chatgpt"],
+  ["Pro 200", new RegExp(`(?<![a-z0-9])pro(?:\\s*[-–—]?\\s*\\$?)200${CHATGPT_PRO_AMOUNT_TRAILING_GUARD}`, "i"), "chatgpt"],
+  ["Pro 100", new RegExp(`(?<![a-z0-9])pro(?:\\s*[-–—]?\\s*\\$?)100${CHATGPT_PRO_AMOUNT_TRAILING_GUARD}`, "i"), "chatgpt"],
+  ["Go Plus", /(?<![a-z0-9])go(?:\s*[-–—]?\s*plus(?![a-z0-9])|\s*\+(?![a-z0-9+]))/i, "opencode"],
+  ["Zen", /(?<![a-z0-9])zen(?![a-z0-9])/i, "opencode"],
+  ["Black", /(?<![a-z0-9])black(?![a-z0-9])/i, "opencode"],
+  ["Go", /(?<![a-z0-9])go(?![a-z0-9])/i, "opencode"],
+  ["Go", /(?<![a-z0-9])(?:chatgpt|gpt)\s+go(?![a-z0-9])/i, "chatgpt"],
   ["Ultra", /(?<![a-z0-9])(?:ai\s+)?ultra(?![a-z0-9])/i],
   ["Advanced", /(?<![a-z0-9])advanced(?![a-z0-9])/i],
   ["Enterprise", /(?<![a-z0-9])enterprise(?![a-z0-9])/i],
@@ -135,9 +151,6 @@ const PLAN_RULES: ReadonlyArray<readonly [label: string, pattern: RegExp, requir
   ["Max", /(?<![a-z0-9])max(?![a-z0-9])/i],
   ["Plus", /(?<![a-z0-9])plus(?![a-z0-9])/i],
   ["Pro", /(?<![a-z0-9])(?:ai\s+)?pro(?![a-z0-9])/i],
-  ["Go", /(?<![a-z0-9])(?:chatgpt|gpt)\s+go(?![a-z0-9])/i, "chatgpt"],
-  ["Zen", /(?<![a-z0-9])zen(?![a-z0-9])/i, "opencode"],
-  ["Black", /(?<![a-z0-9])black(?![a-z0-9])/i, "opencode"],
   ["API", /(?<![a-z0-9])api(?![a-z0-9])/i],
 ];
 
@@ -332,9 +345,10 @@ function extractCardName(
 
 function extractPlanFromCleanedText(cleaned: string, platformId: string | null): string | null {
   if (!cleaned) return null;
+  const normalized = cleaned.normalize("NFKC");
   for (const [label, pattern, requiredPlatform] of PLAN_RULES) {
     if (requiredPlatform && platformId !== requiredPlatform) continue;
-    if (pattern.test(cleaned)) return label;
+    if (pattern.test(normalized)) return label;
   }
   return null;
 }

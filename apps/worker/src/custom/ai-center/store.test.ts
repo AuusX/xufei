@@ -82,6 +82,7 @@ describe("ai-center store", () => {
     expect(state.revision).toBe(0);
     expect(state.platforms).toEqual(DEFAULT_AI_CENTER_PLATFORMS);
     expect(state.links).toEqual([]);
+    expect(state.planPrices).toEqual([]);
     expect(state.subscriptions).toEqual([]);
   });
 
@@ -440,7 +441,7 @@ describe("ai-center store", () => {
       DB: {
         prepare: (sql: string) => {
           const stmt = env.DB.prepare(sql);
-          const isSnapshotTable = /\b(?:ai_center_(?:state|platform|link)|subscriptions)\b/i.test(sql);
+          const isSnapshotTable = /\b(?:ai_center_(?:state|platform|link|plan_price)|subscriptions)\b/i.test(sql);
           if (!isSnapshotTable) return stmt;
           const wrap = (target: D1PreparedStatement) => ({
             __raw: target,
@@ -483,7 +484,7 @@ describe("ai-center store", () => {
     const snapshotV1 = await getAiCenterState(observedEnv, USER_A);
     countingReads = false;
     expect(standaloneReadQueries).toBe(0);
-    expect(readBatchSizes).toEqual([5]);
+    expect(readBatchSizes).toEqual([6]);
     expect(snapshotV1.revision).toBe(1);
     expect(snapshotV1.platforms).toEqual([{ id: "claude", name: "Claude", pinned: false }]);
     expect(snapshotV1.links).toEqual([{ subscriptionId: sub1.id, platformId: "claude", alias: "v1" }]);
@@ -604,7 +605,7 @@ describe("ai-center store", () => {
     };
 
     const assertAdditiveOnlyDdl = (sqlList: readonly string[]) => {
-      expect(sqlList).toHaveLength(6);
+      expect(sqlList).toHaveLength(8);
       for (const sql of sqlList) {
         expect(sql).toMatch(/^\s*CREATE\s+(?:TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\b/i);
         expect(sql).not.toMatch(/\b(?:DROP|ALTER|RENAME|sqlite_master)\b/i);
@@ -684,6 +685,7 @@ describe("ai-center store", () => {
     expect(indexNames).toEqual([
       "idx_ai_center_link_subscription",
       "idx_ai_center_link_user_order",
+      "idx_ai_center_plan_price_user_order",
       "idx_ai_center_platform_user_order",
     ]);
 

@@ -5,6 +5,8 @@
  * 失败时清除缓存允许后续请求重试；仅保存用户级 AI 元数据，不触碰上游 `subscriptions` 或拼车表。
  * 表定义仅使用固定幂等 `CREATE TABLE/INDEX IF NOT EXISTS`，参考原生派生表声明用户、订阅与平台
  * `ON DELETE CASCADE` 外键，删除原订阅或注销用户时物理级联清理，绝不在请求路径中执行删表或重建。
+ * `ai_center_plan_price` 仅独立关联 `users(id) ON DELETE CASCADE`，不挂 `ai_center_platform` 外键，
+ * 以避免旧客户端 PUT 先删全部平台再插时误级联清空标价；已删平台的标价在同一 batch 内显式清理。
  */
 import type { Env } from "../../types";
 
@@ -39,9 +41,20 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     PRIMARY KEY (user_id, subscription_id),
     FOREIGN KEY (user_id, platform_id) REFERENCES ai_center_platform(user_id, id) ON DELETE CASCADE
   )`,
+  `CREATE TABLE IF NOT EXISTS ai_center_plan_price (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    platform_id TEXT NOT NULL,
+    plan_key TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    usd_cents INTEGER NOT NULL CHECK (usd_cents >= 0 AND usd_cents <= 99999999),
+    sort_order INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, platform_id, plan_key)
+  )`,
   `CREATE INDEX IF NOT EXISTS idx_ai_center_platform_user_order ON ai_center_platform (user_id, sort_order)`,
   `CREATE INDEX IF NOT EXISTS idx_ai_center_link_user_order ON ai_center_link (user_id, sort_order)`,
   `CREATE INDEX IF NOT EXISTS idx_ai_center_link_subscription ON ai_center_link (subscription_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_ai_center_plan_price_user_order ON ai_center_plan_price (user_id, sort_order, platform_id, plan_key)`,
 ];
 
 const schemaReadyByDb = new WeakMap<D1Database, Promise<void>>();
