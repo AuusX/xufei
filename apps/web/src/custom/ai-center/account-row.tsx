@@ -39,6 +39,7 @@ import {
   formatCardSourceSummary,
   formatCny,
   formatMoney,
+  formatUsdCents,
   getMaskedSubscriptionTitle,
   maskCardLast4,
   maskCardName,
@@ -305,6 +306,11 @@ export function AccountRow({
             {displayPlan ? (
               <span className="max-w-28 truncate rounded-md border border-primary/20 bg-primary/8 px-1.5 py-0.5 text-[11px] font-medium text-primary">
                 {displayPlan}
+              </span>
+            ) : null}
+            {account.listPrice.usdCents !== null ? (
+              <span className="shrink-0 rounded-md border bg-muted/50 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-muted-foreground">
+                标价 {formatUsdCents(account.listPrice.usdCents)}
               </span>
             ) : null}
             {account.accountStatus !== "normal" ? (
@@ -579,6 +585,16 @@ export function AccountRow({
                     </dt>
                     <dd className="mt-0.5 wrap-break-word text-foreground">
                       {displayPlan || "—"}
+                    </dd>
+                  </div>
+                  <div className="min-w-0">
+                    <dt className="text-muted-foreground">套餐标价（筛选排序用）</dt>
+                    <dd className="mt-0.5 tabular-nums text-foreground">
+                      {account.listPrice.usdCents !== null
+                        ? `标价 ${formatUsdCents(account.listPrice.usdCents)}（${
+                            account.listPrice.source === "manual" ? "自定义标价" : "默认标价"
+                          }）`
+                        : "未定价"}
                     </dd>
                   </div>
                   <div className="min-w-0">

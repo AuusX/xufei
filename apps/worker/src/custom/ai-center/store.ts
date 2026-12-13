@@ -22,9 +22,11 @@ import { todayForUser } from "../carpool/time";
 import {
   DEFAULT_AI_CENTER_PLATFORMS,
   maskFullCardNumbers,
+  normalizeAiPlanKey,
   sanitizeReadCardLast4,
   toAccountStatus,
   type AiCenterLink,
+  type AiCenterPlanPrice,
   type AiCenterPlatform,
   type AiCenterSource,
   type AiCenterSourceMember,
@@ -65,6 +67,12 @@ interface AiCenterLinkRow {
   login_method: string | null;
   usage: string | null;
   account_status: string | null;
+}
+
+interface AiCenterPlanPriceRow {
+  platform_id: string;
+  plan: string;
+  usd_cents: number;
 }
 
 interface SubscriptionPlanJoinRow {
@@ -167,7 +175,7 @@ async function allSubscriptionsOwnedByUser(env: Env, userId: string, subscriptio
 export async function getAiCenterState(env: Env, userId: string): Promise<AiCenterStateResponse> {
   await Promise.all([ensureAiCenterSchema(env), ensureCarpoolSchema(env)]);
 
-  // 配置三表（revision / platforms / links）与订阅/计划在同一 D1 batch 事务快照内读取，
+  // 配置四表（revision / platforms / links / planPrices）与订阅/计划在同一 D1 batch 事务快照内读取，
   // 防止与并发 PUT 交错读出混合新旧状态而绕过乐观锁版本校验。
   const [snapshotResults, overlayMap, carMetaMap, today] = await Promise.all([
     env.DB.batch([
@@ -180,6 +188,12 @@ export async function getAiCenterState(env: Env, userId: string): Promise<AiCent
          JOIN subscriptions s ON s.id = l.subscription_id AND s.user_id = l.user_id
          WHERE l.user_id = ?
          ORDER BY l.sort_order ASC`,
+      ).bind(userId),
+      env.DB.prepare(
+        `SELECT platform_id, plan, usd_cents
+         FROM ai_center_plan_price
+         WHERE user_id = ?
+         ORDER BY sort_order ASC, platform_id ASC, plan_key ASC`,
       ).bind(userId),
       env.DB.prepare(
         `SELECT ${SUBSCRIPTION_COLUMNS}, s.payment_method, s.website, s.notes
@@ -200,10 +214,11 @@ export async function getAiCenterState(env: Env, userId: string): Promise<AiCent
     todayForUser(env, userId),
   ]);
 
-  const [stateResult, platformResult, linkResult, subResult, planJoinResult] = snapshotResults;
+  const [stateResult, platformResult, linkResult, planPriceResult, subResult, planJoinResult] = snapshotResults;
   const stateRow = (stateResult?.results?.[0] as AiCenterStateRow | undefined) ?? null;
   const platformRows = (platformResult?.results ?? []) as AiCenterPlatformRow[];
   const linkRows = (linkResult?.results ?? []) as AiCenterLinkRow[];
+  const planPriceRows = (planPriceResult?.results ?? []) as AiCenterPlanPriceRow[];
   const subRows = (subResult?.results ?? []) as AiCenterSubscriptionRow[];
   const planJoinRows = (planJoinResult?.results ?? []) as SubscriptionPlanJoinRow[];
 
@@ -266,6 +281,7 @@ export async function getAiCenterState(env: Env, userId: string): Promise<AiCent
       revision: 0,
       platforms: DEFAULT_AI_CENTER_PLATFORMS.map((platform) => ({ ...platform })),
       links: [],
+      planPrices: [],
       subscriptions,
     };
   }
@@ -279,11 +295,19 @@ export async function getAiCenterState(env: Env, userId: string): Promise<AiCent
   const links: AiCenterLink[] = linkRows
     .filter((row) => liveSubIds.has(row.subscription_id) && platformIds.has(row.platform_id))
     .map(rowToLink);
+  const planPrices: AiCenterPlanPrice[] = planPriceRows
+    .filter((row) => platformIds.has(row.platform_id))
+    .map((row) => ({
+      platformId: row.platform_id,
+      plan: row.plan,
+      usdCents: Number(row.usd_cents),
+    }));
 
   return {
     revision: Number(stateRow.revision),
     platforms,
     links,
+    planPrices,
     subscriptions,
   };
 }
@@ -403,6 +427,49 @@ export async function saveAiCenterState(
            json_extract(value, '$.sortOrder')
          FROM json_each(?)`,
       ).bind(userId, JSON.stringify(chunk)),
+    );
+  }
+
+  // 4. 套餐标价覆盖：显式传入 planPrices 时全量替换（[] 清空）；未传时保留仍存在平台下的标价并清理已删平台。
+  if (input.planPrices !== undefined) {
+    statements.push(env.DB.prepare(`DELETE FROM ai_center_plan_price WHERE user_id = ?`).bind(userId));
+    const planPricePayload = input.planPrices.map((item, index) => ({
+      platformId: item.platformId,
+      planKey: normalizeAiPlanKey(item.plan),
+      plan: item.plan,
+      usdCents: item.usdCents,
+      sortOrder: index,
+    }));
+    for (const chunk of chunkArray(planPricePayload, WRITE_CHUNK_SIZE)) {
+      statements.push(
+        env.DB.prepare(
+          `INSERT INTO ai_center_plan_price (
+             user_id, platform_id, plan_key, plan, usd_cents, sort_order, updated_at
+           )
+           SELECT
+             ?,
+             json_extract(value, '$.platformId'),
+             json_extract(value, '$.planKey'),
+             json_extract(value, '$.plan'),
+             json_extract(value, '$.usdCents'),
+             json_extract(value, '$.sortOrder'),
+             ?
+           FROM json_each(?)`,
+        ).bind(userId, now, JSON.stringify(chunk)),
+      );
+    }
+  } else {
+    statements.push(
+      env.DB.prepare(
+        `DELETE FROM ai_center_plan_price
+         WHERE user_id = ?
+           AND NOT EXISTS (
+             SELECT 1
+             FROM ai_center_platform p
+             WHERE p.user_id = ai_center_plan_price.user_id
+               AND p.id = ai_center_plan_price.platform_id
+           )`,
+      ).bind(userId),
     );
   }
 

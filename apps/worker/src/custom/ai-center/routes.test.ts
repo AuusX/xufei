@@ -507,4 +507,258 @@ describe("ai-center worker routes", () => {
     expect(bodyB.data.subscriptions[0]?.hints.cardLast4).toBe("1122");
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
+
+  it("persists planPrices via HTTP, enforces validation bounds, preserves on legacy PUT, and isolates users", async () => {
+    const { env, credsA, credsB, authedRequest } = await setup();
+    await seedSubscription(env, USER_A, "sub_pp_a", { name: "Claude Max 20x" });
+
+    // 初始 GET 返回空 planPrices
+    const initialA = (await (await authedRequest(credsA, "GET")).json()) as {
+      ok: boolean;
+      data: { revision: number; planPrices: unknown[] };
+    };
+    expect(initialA.ok).toBe(true);
+    expect(initialA.data.revision).toBe(0);
+    expect(initialA.data.planPrices).toEqual([]);
+
+    const basePlatforms = [
+      { id: "claude", name: "Claude", pinned: false },
+      { id: "chatgpt", name: "ChatGPT", pinned: false },
+    ];
+
+    const invalidPlanPricePayloads: Array<[label: string, payload: unknown]> = [
+      [
+        "dangling platformId in planPrices",
+        {
+          revision: 0,
+          platforms: [{ id: "claude", name: "Claude", pinned: false }],
+          links: [],
+          planPrices: [{ platformId: "chatgpt", plan: "Pro 200", usdCents: 20000 }],
+        },
+      ],
+      [
+        "duplicate exact plan in same platform",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: [
+            { platformId: "claude", plan: "Max 20x", usdCents: 20000 },
+            { platformId: "claude", plan: "Max 20x", usdCents: 21000 },
+          ],
+        },
+      ],
+      [
+        "duplicate normalized plan key (case + whitespace + NFKC)",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: [
+            { platformId: "chatgpt", plan: "Pro 200", usdCents: 20000 },
+            { platformId: "chatgpt", plan: "  ｐｒｏ\u3000２００  ", usdCents: 25000 },
+          ],
+        },
+      ],
+      [
+        "negative usdCents",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: [{ platformId: "claude", plan: "Pro", usdCents: -1 }],
+        },
+      ],
+      [
+        "usdCents over max 99999999",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: [{ platformId: "claude", plan: "Pro", usdCents: 100_000_000 }],
+        },
+      ],
+      [
+        "non-integer usdCents",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: [{ platformId: "claude", plan: "Pro", usdCents: 19.99 }],
+        },
+      ],
+      [
+        "empty plan after trim",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: [{ platformId: "claude", plan: "   ", usdCents: 2000 }],
+        },
+      ],
+      [
+        "plan exceeds 80 chars after trim",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: [{ platformId: "claude", plan: "p".repeat(81), usdCents: 2000 }],
+        },
+      ],
+      [
+        "control char in plan",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: [{ platformId: "claude", plan: "Max\n20x", usdCents: 20000 }],
+        },
+      ],
+      [
+        "leading tab control char in plan",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: [{ platformId: "claude", plan: "\tMax 20x", usdCents: 20000 }],
+        },
+      ],
+      [
+        "control char in platformId",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: [{ platformId: "claude\u0000", plan: "Pro", usdCents: 2000 }],
+        },
+      ],
+      [
+        "full card number in plan",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: [{ platformId: "claude", plan: "4111 1111 1111 1111", usdCents: 2000 }],
+        },
+      ],
+      [
+        "credential secret in plan",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: [{ platformId: "claude", plan: "password: mySecret123", usdCents: 2000 }],
+        },
+      ],
+      [
+        "API key in plan",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: [{ platformId: "claude", plan: "sk-proj-1234567890abcdef1234567890", usdCents: 2000 }],
+        },
+      ],
+      [
+        "unknown extra property on planPrice item",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: [{ platformId: "claude", plan: "Pro", usdCents: 2000, extra: true }],
+        },
+      ],
+      [
+        "null planPrices instead of array",
+        {
+          revision: 0,
+          platforms: basePlatforms,
+          links: [],
+          planPrices: null,
+        },
+      ],
+    ];
+
+    for (const [label, payload] of invalidPlanPricePayloads) {
+      const res = await authedRequest(credsA, "PUT", { body: payload });
+      expect(res.status, label).toBe(400);
+      await expect(res.json()).resolves.toMatchObject({ error: { code: "INVALID_PAYLOAD" } });
+    }
+
+    // 正常保存边界值（0 与 99999999，trim 后恰好 80 字符，不同平台同名套餐共存）
+    const maxLenPlan = "P".repeat(80);
+    const saveA = await authedRequest(credsA, "PUT", {
+      body: {
+        revision: 0,
+        platforms: basePlatforms,
+        links: [],
+        planPrices: [
+          { platformId: " claude ", plan: "  Pro  ", usdCents: 0 },
+          { platformId: "chatgpt", plan: "Pro", usdCents: 99_999_999 },
+          { platformId: "claude", plan: `  ${maxLenPlan}  `, usdCents: 20000 },
+        ],
+      },
+    });
+    expect(saveA.status).toBe(200);
+    await expect(saveA.json()).resolves.toMatchObject({ ok: true, data: { revision: 1 } });
+
+    const getA1 = (await (await authedRequest(credsA, "GET")).json()) as {
+      data: { revision: number; planPrices: Array<{ platformId: string; plan: string; usdCents: number }> };
+    };
+    expect(getA1.data.planPrices).toEqual([
+      { platformId: "claude", plan: "Pro", usdCents: 0 },
+      { platformId: "chatgpt", plan: "Pro", usdCents: 99_999_999 },
+      { platformId: "claude", plan: maxLenPlan, usdCents: 20000 },
+    ]);
+
+    // 用户 B 隔离：看不到用户 A 的标价，独立写入不影响用户 A
+    const saveB = await authedRequest(credsB, "PUT", {
+      body: {
+        revision: 0,
+        platforms: [{ id: "claude", name: "Claude", pinned: false }],
+        links: [],
+        planPrices: [{ platformId: "claude", plan: "Pro", usdCents: 1800 }],
+      },
+    });
+    expect(saveB.status).toBe(200);
+
+    // 旧客户端 PUT（不传 planPrices）同时删除 chatgpt 并重命名 claude -> 保留 claude，清除 chatgpt
+    const legacyPutA = await authedRequest(credsA, "PUT", {
+      body: {
+        revision: 1,
+        platforms: [{ id: "claude", name: "Anthropic Claude", pinned: true }],
+        links: [],
+      },
+    });
+    expect(legacyPutA.status).toBe(200);
+
+    const getA2 = (await (await authedRequest(credsA, "GET")).json()) as {
+      data: { planPrices: Array<{ platformId: string; plan: string; usdCents: number }> };
+    };
+    expect(getA2.data.planPrices).toEqual([
+      { platformId: "claude", plan: "Pro", usdCents: 0 },
+      { platformId: "claude", plan: maxLenPlan, usdCents: 20000 },
+    ]);
+
+    // 显式传 planPrices: [] 清空用户 A，但不影响用户 B
+    const clearA = await authedRequest(credsA, "PUT", {
+      body: {
+        revision: 2,
+        platforms: [{ id: "claude", name: "Anthropic Claude", pinned: true }],
+        links: [],
+        planPrices: [],
+      },
+    });
+    expect(clearA.status).toBe(200);
+
+    const getA3 = (await (await authedRequest(credsA, "GET")).json()) as {
+      data: { planPrices: unknown[] };
+    };
+    expect(getA3.data.planPrices).toEqual([]);
+
+    const getB = (await (await authedRequest(credsB, "GET")).json()) as {
+      data: { planPrices: Array<{ platformId: string; plan: string; usdCents: number }> };
+    };
+    expect(getB.data.planPrices).toEqual([{ platformId: "claude", plan: "Pro", usdCents: 1800 }]);
+  });
 });

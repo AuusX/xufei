@@ -13,11 +13,23 @@ import {
 } from "@/lib/time/date-only";
 import { getEffectiveSubscriptionStatus } from "@/modules/subscriptions/domain/subscription-status";
 import type { BillingCycle, CustomCycleUnit, SubscriptionStatus } from "@/types/subscription";
-import type { AiAccountStatus, AiLink, AiPlatform, AiSourceSubscription } from "./api";
+import type { AiAccountStatus, AiLink, AiPlanPrice, AiPlatform, AiSourceSubscription } from "./api";
 import { EXPIRING_WINDOW_DAYS } from "./ai-center-costs";
-import { isAiAccountStatus, type AiCenterViewId } from "./ai-center-platforms";
+import {
+  decodePlanFilterValue,
+  HIDDEN_CUSTOM_PLAN_FILTER_VALUE,
+  isSafeGenericPlanLabel,
+  normalizePlanKey,
+  resolvePlanListPrice,
+  resolvePriceTier,
+  UNSET_PLAN_FILTER_VALUE,
+  type PriceSortOrder,
+  type ResolvedPlanListPrice,
+} from "./ai-center-plan-prices";
+import { isAiAccountStatus, isPlatformView, type AiCenterViewId } from "./ai-center-platforms";
 
 export * from "./ai-center-costs";
+export * from "./ai-center-plan-prices";
 export * from "./ai-center-platforms";
 
 export type AccountModeFilter = "all" | "solo" | "carpool";
@@ -192,8 +204,6 @@ const EMAIL_EXACT_RE =
   /^[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}$/;
 const EMAIL_EXTRACT_RE =
   /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}(?![A-Za-z])/;
-const SAFE_GENERIC_PLAN_RE =
-  /^(?:AI\s+)?(?:Pro|Plus|Max(?:\s*\d+x)?|Team|Ultra|Advanced|Enterprise|Business|Go|Zen|Black|API|Free|Starter|Basic|Standard|Individual|Personal|Family|Student|Hobby)$/i;
 
 export function isEmailAddress(value: string): boolean {
   const trimmed = value.trim();
@@ -231,17 +241,6 @@ export function maskRawTextForPrivacy(value: string): string {
   return value
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "***@***")
     .replace(/\b\d{4,}\b/g, "••••");
-}
-
-export function isSafeGenericPlanLabel(plan: string): boolean {
-  const trimmed = plan.trim();
-  return trimmed.length > 0 && SAFE_GENERIC_PLAN_RE.test(trimmed);
-}
-
-export function maskPlanForPrivacy(plan: string): string {
-  const trimmed = plan.trim();
-  if (!trimmed) return "";
-  return isSafeGenericPlanLabel(trimmed) ? trimmed : "套餐已隐藏";
 }
 
 export function maskLoginMethodForPrivacy(value: string): string {
@@ -363,6 +362,8 @@ export interface AiAccountView {
   cardName: ResolvedField;
   cardLast4: ResolvedField;
   plan: ResolvedField;
+  planKey: string;
+  listPrice: ResolvedPlanListPrice;
   loginMethod: string;
   usage: string;
   autoPreview: AutoExtractedPreview;
@@ -381,6 +382,7 @@ export function resolveAiAccountView(
   sub: AiSourceSubscription,
   platform: AiPlatform | undefined,
   today: DateOnly | string,
+  planPrices: readonly AiPlanPrice[] | ReadonlyMap<string, number> = [],
 ): AiAccountView {
   const autoPreview = resolveAutoExtractedPreview(sub);
   const platformName = platform?.name ?? "未分类平台";
@@ -409,6 +411,8 @@ export function resolveAiAccountView(
   const plan: ResolvedField = manualPlan
     ? { value: manualPlan, source: "manual" }
     : autoPreview.plan;
+  const planKey = normalizePlanKey(plan.value);
+  const listPrice = resolvePlanListPrice(link.platformId, plan.value, planPrices, platform?.name);
 
   const isBuyout = isSubscriptionBuyout(sub);
   const effectiveStatus = computeEffectiveStatus(sub, today);
@@ -463,6 +467,8 @@ export function resolveAiAccountView(
     cardName,
     cardLast4,
     plan,
+    planKey,
+    listPrice,
     loginMethod,
     usage,
     autoPreview,
@@ -477,19 +483,39 @@ export function resolveAiAccountView(
   };
 }
 
-function expirySortBucket(account: AiAccountView): number {
+function accountSortBucket(account: AiAccountView): number {
   if (account.effectiveStatus === "expired") return 0;
   if (account.effectiveStatus === "active" || account.effectiveStatus === "trial") {
-    return account.isBuyout ? 2 : 1;
+    if (account.isBuyout) return 3;
+    return account.isExpiringSoon ? 1 : 2;
   }
-  return 3;
+  return 4;
 }
 
-/** 按主订阅有效到期排序：已过期 > 生效中按到期升序 > 一次性买断 > 已暂停/已取消。 */
-export function sortAiAccounts(accounts: readonly AiAccountView[]): AiAccountView[] {
+/**
+ * 账号排序：
+ * - 已过期（Bucket 0）与 7 天内临期（Bucket 1）保留原优先级，按到期日升序；
+ * - 其他正常生效/试用账号（Bucket 2）按套餐美元标价排序（默认高→低，可切低→高，未定价双向置后），同价按到期日稳定排序；
+ * - 一次性买断（Bucket 3）与已暂停/已取消（Bucket 4）保持靠后。
+ */
+export function sortAiAccounts(
+  accounts: readonly AiAccountView[],
+  priceSortOrder: PriceSortOrder = "desc",
+): AiAccountView[] {
   return [...accounts].sort((a, b) => {
-    const bucketDiff = expirySortBucket(a) - expirySortBucket(b);
-    if (bucketDiff !== 0) return bucketDiff;
+    const bucketA = accountSortBucket(a);
+    const bucketB = accountSortBucket(b);
+    if (bucketA !== bucketB) return bucketA - bucketB;
+
+    if (bucketA === 2) {
+      const aPrice = a.listPrice.usdCents;
+      const bPrice = b.listPrice.usdCents;
+      if (aPrice !== null && bPrice === null) return -1;
+      if (aPrice === null && bPrice !== null) return 1;
+      if (aPrice !== null && bPrice !== null && aPrice !== bPrice) {
+        return priceSortOrder === "desc" ? bPrice - aPrice : aPrice - bPrice;
+      }
+    }
 
     const aDate = isValidDateOnly(a.subscription.nextBillingDate)
       ? a.subscription.nextBillingDate
@@ -573,20 +599,49 @@ export interface FilterAiAccountsOptions {
   view: AiCenterViewId;
   modeFilter: AccountModeFilter;
   searchQuery: string;
-  searchAllPlatforms?: boolean;
+  /** 平台视图下的精确套餐筛选值（all / __unset__ / __hidden_custom__ / 编码后套餐键）。 */
+  planFilter?: string;
+  /** 全部账号或快捷视图下的美元标价档筛选（all / tier:10-20 / tier:100 / tier:200 / exact:<cents> / unpriced）。 */
+  priceTierFilter?: string;
 }
 
+/**
+ * 在当前平台或快捷栏目内执行搜索、自用/拼车、套餐（平台视图）或标价档（总览/快捷视图）组合筛选。
+ * 手动搜索始终限制在当前栏目，不跨平台串台；跨平台反查由页面显式切到「全部账号」完成。
+ */
 export function filterAiAccounts(
   accounts: readonly AiAccountView[],
   options: FilterAiAccountsOptions,
 ): AiAccountView[] {
   const query = options.searchQuery.trim().toLowerCase();
-  const useAllPlatforms = query.length > 0 && (options.searchAllPlatforms ?? true);
-  const scoped = useAllPlatforms ? accounts : filterAccountsByView(accounts, options.view);
+  const scoped = filterAccountsByView(accounts, options.view);
+  const onPlatformView = isPlatformView(options.view);
+  const planFilter = options.planFilter ?? "all";
+  const priceTierFilter = options.priceTierFilter ?? "all";
+  const targetPlanKey =
+    onPlatformView &&
+    planFilter !== "all" &&
+    planFilter !== UNSET_PLAN_FILTER_VALUE &&
+    planFilter !== HIDDEN_CUSTOM_PLAN_FILTER_VALUE
+      ? decodePlanFilterValue(planFilter)
+      : null;
 
   return scoped.filter((item) => {
     if (options.modeFilter === "carpool" && !item.isCarpoolActive) return false;
     if (options.modeFilter === "solo" && item.isCarpoolActive) return false;
+
+    if (onPlatformView) {
+      if (planFilter === UNSET_PLAN_FILTER_VALUE) {
+        if (item.planKey !== "") return false;
+      } else if (planFilter === HIDDEN_CUSTOM_PLAN_FILTER_VALUE) {
+        if (!item.planKey || isSafeGenericPlanLabel(item.plan.value)) return false;
+      } else if (planFilter !== "all") {
+        if (!targetPlanKey || item.planKey !== targetPlanKey) return false;
+      }
+    } else if (priceTierFilter !== "all") {
+      if (resolvePriceTier(item.listPrice.usdCents).key !== priceTierFilter) return false;
+    }
+
     if (query.length > 0 && !item.searchHaystack.includes(query)) return false;
     return true;
   });

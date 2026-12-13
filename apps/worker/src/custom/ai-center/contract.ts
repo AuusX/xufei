@@ -16,6 +16,12 @@ export interface AiCenterPlatform {
   pinned: boolean;
 }
 
+export interface AiCenterPlanPrice {
+  platformId: string;
+  plan: string;
+  usdCents: number;
+}
+
 export interface AiCenterLink {
   subscriptionId: string;
   platformId: string;
@@ -97,7 +103,15 @@ export interface AiCenterStateResponse {
   revision: number;
   platforms: AiCenterPlatform[];
   links: AiCenterLink[];
+  planPrices: AiCenterPlanPrice[];
   subscriptions: AiCenterSource[];
+}
+
+export const MAX_PLAN_PRICE_USD_CENTS = 99_999_999;
+
+/** 套餐标价规范化 key（与前端保持逐字一致）：同一用户同平台下按此 key 唯一。 */
+export function normalizeAiPlanKey(plan: string): string {
+  return plan.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
 }
 
 export const DEFAULT_AI_CENTER_PLATFORMS: readonly AiCenterPlatform[] = [
@@ -194,10 +208,9 @@ export function sanitizeReadCardLast4(value: string | null): string | null {
 function safeIdSchema(maxLen: number) {
   return z
     .string()
-    .trim()
-    .min(1)
-    .max(maxLen)
-    .refine((value) => !CONTROL_CHARS_RE.test(value), "ID 不能包含控制字符");
+    .refine((value) => !CONTROL_CHARS_RE.test(value), "ID 不能包含控制字符")
+    .transform((value) => value.trim())
+    .pipe(z.string().min(1).max(maxLen));
 }
 
 function safeOptionalTextSchema(maxLen: number) {
@@ -246,11 +259,31 @@ const linkSchema = z
   })
   .strict();
 
+const planPriceSchema = z
+  .object({
+    platformId: safeIdSchema(64),
+    plan: z
+      .string()
+      .refine((value) => !CONTROL_CHARS_RE.test(value), "套餐名称不能包含控制字符")
+      .transform((value) => value.trim())
+      .pipe(
+        z
+          .string()
+          .min(1)
+          .max(80)
+          .refine((value) => normalizeAiPlanKey(value).length > 0, "套餐名称不能为空")
+          .refine((value) => !containsSensitiveValue(value), "禁止保存完整银行卡号或明文凭据"),
+      ),
+    usdCents: z.number().int().min(0).max(MAX_PLAN_PRICE_USD_CENTS),
+  })
+  .strict();
+
 export const putAiCenterStateSchema = z
   .object({
     revision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
     platforms: z.array(platformSchema),
     links: z.array(linkSchema),
+    planPrices: z.array(planPriceSchema).optional(),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -286,6 +319,34 @@ export const putAiCenterStateSchema = z
         });
       }
     });
+
+    if (data.planPrices) {
+      const seenKeysByPlatform = new Map<string, Set<string>>();
+      data.planPrices.forEach((item, index) => {
+        if (!platformIds.has(item.platformId)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["planPrices", index, "platformId"],
+            message: `套餐标价引用了不存在的平台 ID：${item.platformId}`,
+          });
+        }
+        const planKey = normalizeAiPlanKey(item.plan);
+        let seen = seenKeysByPlatform.get(item.platformId);
+        if (!seen) {
+          seen = new Set<string>();
+          seenKeysByPlatform.set(item.platformId, seen);
+        }
+        if (seen.has(planKey)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["planPrices", index, "plan"],
+            message: `同一平台下重复的套餐标价：${item.plan}`,
+          });
+        } else {
+          seen.add(planKey);
+        }
+      });
+    }
   });
 
 export type PutAiCenterStateInput = z.infer<typeof putAiCenterStateSchema>;

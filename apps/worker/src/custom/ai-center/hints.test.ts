@@ -6,6 +6,7 @@ import {
   containsFullCardNumber,
   containsSensitiveValue,
   maskFullCardNumbers,
+  normalizeAiPlanKey,
   sanitizeReadCardLast4,
 } from "./contract";
 import { extractAiCenterHints } from "./hints";
@@ -406,6 +407,169 @@ describe("extractAiCenterHints", () => {
     expect(res2.email).toBeNull();
     expect(res2.cardName).toBe("招行Visa");
     expect(elapsed2).toBeLessThan(200);
+  });
+
+  it("prioritizes granular plan tiers over coarse Pro/Ultra/Plus and avoids random numbers as tiers", () => {
+    const planCases: Array<[label: string, input: Partial<Parameters<typeof extractAiCenterHints>[0]> & { name: string }, expectedPlatform: string | null, expectedPlan: string | null]> = [
+      // Gemini Ultra 20x / 5x（大小写 / 空格 / × / 全角）
+      ["Gemini Ultra 20x", { name: "Gemini Ultra 20x" }, "gemini", "Ultra 20x"],
+      ["Gemini Ultra 5x", { name: "Gemini Ultra 5x" }, "gemini", "Ultra 5x"],
+      ["Google AI Ultra 20×", { name: "Google AI Ultra 20×" }, "gemini", "Ultra 20x"],
+      ["GEMINI ULTRA 20 X", { name: "GEMINI ULTRA 20 X" }, "gemini", "Ultra 20x"],
+      ["gemini ultra20×", { name: "gemini ultra20×" }, "gemini", "Ultra 20x"],
+      ["Google AI Ultra 5 ×", { name: "Google AI Ultra 5 ×" }, "gemini", "Ultra 5x"],
+      ["Gemini Ultra ２０ｘ fullwidth", { name: "Gemini Ultra ２０ｘ" }, "gemini", "Ultra 20x"],
+      ["Gemini Ultra coarse fallback", { name: "Google AI Ultra" }, "gemini", "Ultra"],
+
+      // ChatGPT Pro 100 / 200 / 500 及 Pro 5x / 20x
+      ["ChatGPT Pro 100", { name: "ChatGPT Pro 100" }, "chatgpt", "Pro 100"],
+      ["ChatGPT Pro 200", { name: "ChatGPT Pro 200 主力" }, "chatgpt", "Pro 200"],
+      ["ChatGPT Pro 500", { name: "ChatGPT Pro 500" }, "chatgpt", "Pro 500"],
+      ["ChatGPT Pro $200", { name: "ChatGPT Pro $200 月付" }, "chatgpt", "Pro 200"],
+      ["GPT Pro 500", { name: "GPT Pro 500 USD" }, "chatgpt", "Pro 500"],
+      ["OpenAI Pro 100", { name: "OpenAI Pro 100 5人车" }, "chatgpt", "Pro 100"],
+      ["ChatGPT Pro 5x", { name: "ChatGPT Pro 5x" }, "chatgpt", "Pro 5x"],
+      ["ChatGPT Pro 20x", { name: "ChatGPT Pro 20x" }, "chatgpt", "Pro 20x"],
+      ["ChatGPT Pro 20×", { name: "ChatGPT Pro 20×" }, "chatgpt", "Pro 20x"],
+      ["ChatGPT Pro 5 ×", { name: "ChatGPT Pro 5 ×" }, "chatgpt", "Pro 5x"],
+      ["ChatGPT Pro coarse fallback", { name: "ChatGPT Pro" }, "chatgpt", "Pro"],
+      ["ChatGPT Go", { name: "ChatGPT Go" }, "chatgpt", "Go"],
+
+      // OpenCode Go / Go Plus（优先于粗略 Plus，且不影响 Zen / Black）
+      ["OpenCode Go Plus", { name: "OpenCode Go Plus" }, "opencode", "Go Plus"],
+      ["OpenCode go-plus", { name: "OpenCode go-plus" }, "opencode", "Go Plus"],
+      ["OpenCode Go+", { name: "OpenCode Go+" }, "opencode", "Go Plus"],
+      ["OpenCode Go", { name: "OpenCode Go" }, "opencode", "Go"],
+      ["OpenCode Go via website", { name: "Go 月付", website: "https://opencode.ai" }, "opencode", "Go"],
+      ["OpenCode Zen unchanged", { name: "OpenCode Zen" }, "opencode", "Zen"],
+      ["OpenCode Black unchanged", { name: "OpenCode Black" }, "opencode", "Black"],
+
+      // Claude Max 5x / 20x 保持正常（含 × / 空格）
+      ["Claude Max 5x", { name: "Claude Max 5x" }, "claude", "Max 5x"],
+      ["Claude Max 20x", { name: "Claude Max 20x" }, "claude", "Max 20x"],
+      ["Claude Max 20×", { name: "Claude Max 20×" }, "claude", "Max 20x"],
+      ["Claude Max 5 ×", { name: "Claude Max 5 ×" }, "claude", "Max 5x"],
+
+      // 避免把随机数字、年份、非美元金额或人数当成档位
+      ["ChatGPT Pro 2026 year", { name: "ChatGPT Pro 2026" }, "chatgpt", "Pro"],
+      ["ChatGPT Pro random 300", { name: "ChatGPT Pro 300" }, "chatgpt", "Pro"],
+      ["ChatGPT Pro random 42", { name: "ChatGPT Pro 42" }, "chatgpt", "Pro"],
+      ["ChatGPT Pro random 1000", { name: "ChatGPT Pro 1000" }, "chatgpt", "Pro"],
+      ["ChatGPT Pro random 15x", { name: "ChatGPT Pro 15x" }, "chatgpt", "Pro"],
+      ["ChatGPT Pro 200元", { name: "ChatGPT Pro 200元" }, "chatgpt", "Pro"],
+      ["ChatGPT Pro 100 RMB", { name: "ChatGPT Pro 100 RMB" }, "chatgpt", "Pro"],
+      ["ChatGPT Pro 200人车", { name: "ChatGPT Pro 200人车" }, "chatgpt", "Pro"],
+      ["ChatGPT Pro #200", { name: "ChatGPT Pro #200" }, "chatgpt", "Pro"],
+      ["ChatGPT Pro 200.5", { name: "ChatGPT Pro 200.5" }, "chatgpt", "Pro"],
+      ["Claude Pro 200 non-chatgpt", { name: "Claude Pro 200" }, "claude", "Pro"],
+      ["Gemini Ultra 2026 year", { name: "Gemini Ultra 2026" }, "gemini", "Ultra"],
+      ["Gemini Ultra random 10x", { name: "Gemini Ultra 10x" }, "gemini", "Ultra"],
+      ["Gemini Ultra random 200", { name: "Gemini Ultra 200" }, "gemini", "Ultra"],
+      ["Claude Max random 10x", { name: "Claude Max 10x" }, "claude", "Max"],
+      ["Claude Max 2026 year", { name: "Claude Max 2026" }, "claude", "Max"],
+    ];
+
+    for (const [label, partial, expectedPlatform, expectedPlan] of planCases) {
+      const hints = extractAiCenterHints({
+        name: partial.name,
+        account: partial.account ?? null,
+        cardLast4: partial.cardLast4 ?? null,
+        paymentMethod: partial.paymentMethod ?? null,
+        website: partial.website ?? null,
+        notes: partial.notes ?? null,
+      });
+      expect(hints.platformId, `${label} platformId`).toBe(expectedPlatform);
+      expect(hints.plan, `${label} plan`).toBe(expectedPlan);
+    }
+  });
+
+  it("handles long consecutive whitespace and common hyphenated plan labels", () => {
+    const longSpaces = " ".repeat(60_000);
+    const mixedWhitespace = " \t\u3000\n".repeat(15_000);
+
+    // 长连续空白下无二义回溯，未命中细粒度后缀时正确回落到粗粒度套餐
+    expect(
+      extractAiCenterHints({
+        name: "ChatGPT 账号",
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: "https://chatgpt.com",
+        notes: `pro${longSpaces}fallback`,
+      }),
+    ).toEqual({
+      email: null,
+      cardName: null,
+      cardLast4: null,
+      platformId: "chatgpt",
+      plan: "Pro",
+    });
+
+    expect(
+      extractAiCenterHints({
+        name: "Claude 账号",
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: "https://claude.ai",
+        notes: `max${mixedWhitespace}20x`,
+      }).plan,
+    ).toBe("Max 20x");
+
+    expect(
+      extractAiCenterHints({
+        name: "OpenCode 账号",
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: "https://opencode.ai",
+        notes: `go${longSpaces}fallback`,
+      }).plan,
+    ).toBe("Go");
+
+    const hyphenatedCases: Array<[label: string, name: string, expectedPlatform: string, expectedPlan: string]> = [
+      ["Claude Max-20x", "Claude Max-20x", "claude", "Max 20x"],
+      ["Claude Max - 5x", "Claude Max - 5x", "claude", "Max 5x"],
+      ["Claude Max–20x en-dash", "Claude Max–20x", "claude", "Max 20x"],
+      ["Gemini Ultra-20x", "Gemini Ultra-20x", "gemini", "Ultra 20x"],
+      ["Google AI Ultra - 5×", "Google AI Ultra - 5×", "gemini", "Ultra 5x"],
+      ["Gemini Ultra—20x em-dash", "Gemini Ultra—20x", "gemini", "Ultra 20x"],
+      ["ChatGPT Pro-200", "ChatGPT Pro-200", "chatgpt", "Pro 200"],
+      ["ChatGPT Pro - $200", "ChatGPT Pro - $200", "chatgpt", "Pro 200"],
+      ["ChatGPT Pro-100", "ChatGPT Pro-100", "chatgpt", "Pro 100"],
+      ["ChatGPT Pro-$500", "ChatGPT Pro-$500", "chatgpt", "Pro 500"],
+      ["ChatGPT Pro-5x", "ChatGPT Pro-5x", "chatgpt", "Pro 5x"],
+      ["ChatGPT Pro - 20x", "ChatGPT Pro - 20x", "chatgpt", "Pro 20x"],
+      ["OpenCode Go-Plus", "OpenCode Go-Plus", "opencode", "Go Plus"],
+      ["OpenCode Go - Plus", "OpenCode Go - Plus", "opencode", "Go Plus"],
+      ["OpenCode Go–Plus en-dash", "OpenCode Go–Plus", "opencode", "Go Plus"],
+      ["OpenCode Go +", "OpenCode Go +", "opencode", "Go Plus"],
+      ["ChatGPT Pro-200元 guard", "ChatGPT Pro-200元", "chatgpt", "Pro"],
+      ["ChatGPT Pro 200-500 guard", "ChatGPT Pro 200-500", "chatgpt", "Pro"],
+    ];
+
+    for (const [label, name, expectedPlatform, expectedPlan] of hyphenatedCases) {
+      const hints = extractAiCenterHints({
+        name,
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: null,
+        notes: null,
+      });
+      expect(hints.platformId, `${label} platformId`).toBe(expectedPlatform);
+      expect(hints.plan, `${label} plan`).toBe(expectedPlan);
+    }
+  });
+});
+
+describe("normalizeAiPlanKey", () => {
+  it("normalizes NFKC width, collapses unicode whitespace, trims, and lowercases consistently", () => {
+    expect(normalizeAiPlanKey("  Max   20x  ")).toBe("max 20x");
+    expect(normalizeAiPlanKey("Ｍａｘ\u3000２０Ｘ")).toBe("max 20x");
+    expect(normalizeAiPlanKey("Pro 200")).toBe("pro 200");
+    expect(normalizeAiPlanKey("Go   Plus")).toBe("go plus");
+    expect(normalizeAiPlanKey("Ultra 20×")).toBe("ultra 20×");
   });
 });
 

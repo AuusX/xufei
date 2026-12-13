@@ -60,17 +60,25 @@ export interface AiSourceSubscription extends CarpoolSubscription {
   hints: AiSourceHints;
 }
 
+export interface AiPlanPrice {
+  platformId: string;
+  plan: string;
+  usdCents: number;
+}
+
 export interface AiCenterState {
   revision: number;
   platforms: AiPlatform[];
   links: AiLink[];
   subscriptions: AiSourceSubscription[];
+  planPrices?: AiPlanPrice[];
 }
 
 export interface SaveAiCenterStateInput {
   revision: number;
   platforms: AiPlatform[];
   links: AiLink[];
+  planPrices?: AiPlanPrice[];
 }
 
 export interface SaveAiCenterStateResult {
@@ -147,7 +155,33 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return (payload?.data ?? null) as T;
 }
 
-/** 读取当前用户的 AI 中心全量状态（revision、平台、关联与全部源订阅）。 */
+const MAX_PLAN_PRICE_USD_CENTS = 99_999_999;
+
+function sanitizePlanPrices(raw: unknown): AiPlanPrice[] {
+  if (!Array.isArray(raw)) return [];
+  const result: AiPlanPrice[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    const platformId = typeof record["platformId"] === "string" ? record["platformId"].trim() : "";
+    const plan = typeof record["plan"] === "string" ? record["plan"] : "";
+    const usdCents = record["usdCents"];
+    if (
+      !platformId ||
+      !plan.trim() ||
+      typeof usdCents !== "number" ||
+      !Number.isInteger(usdCents) ||
+      usdCents < 0 ||
+      usdCents > MAX_PLAN_PRICE_USD_CENTS
+    ) {
+      continue;
+    }
+    result.push({ platformId, plan, usdCents });
+  }
+  return result;
+}
+
+/** 读取当前用户的 AI 中心全量状态（revision、平台、关联、套餐标价覆盖与全部源订阅）。 */
 export async function fetchAiCenterState(): Promise<AiCenterState> {
   const data = await apiFetch<AiCenterState | null>(AI_CENTER_STATE_URL);
   if (!data) {
@@ -158,6 +192,7 @@ export async function fetchAiCenterState(): Promise<AiCenterState> {
     platforms: Array.isArray(data.platforms) ? data.platforms : [],
     links: Array.isArray(data.links) ? data.links : [],
     subscriptions: Array.isArray(data.subscriptions) ? data.subscriptions : [],
+    planPrices: sanitizePlanPrices(data.planPrices),
   };
 }
 

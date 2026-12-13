@@ -293,8 +293,12 @@ describe("AiCenterPage integration", () => {
     expect(dumpedStorage).not.toContain("secret.raw@gmail.com");
     expect(dumpedStorage).not.toContain("4242");
 
-    // 点击卡片信息反查 4242，自动全平台命中 Claude 与 ChatGPT 两条账号
+    // 点击卡片信息反查 4242，显式切到「全部账号」并跨平台命中 Claude 与 ChatGPT 两条账号
     fireEvent.click(screen.getByRole("button", { name: /按卡信息反查/ }));
+    expect(within(sidebar).getByRole("button", { name: /全部账号/ })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
     expect(screen.getByText("主力拼车 GPT")).toBeInTheDocument();
     expect(screen.getByText("secret.raw@gmail.com 招行卡4242 Claude Max")).toBeInTheDocument();
 
