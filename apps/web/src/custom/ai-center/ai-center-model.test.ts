@@ -364,7 +364,7 @@ describe("ai-center-model domain logic", () => {
     expect(deleted.ok).toBe(true);
   });
 
-  it("supports full-platform search across email, cardName, cardLast4, and mode filtering", () => {
+  it("scopes manual search to current platform view while allowing global search in all view", () => {
     const s1 = makeSub({
       id: "s1",
       name: "Claude A",
@@ -383,13 +383,21 @@ describe("ai-center-model domain logic", () => {
       resolveAiAccountView({ subscriptionId: "s2", platformId: "chatgpt" }, s2, DEFAULT_PLATFORMS[1], TODAY),
     ];
 
-    // 当前在 Claude 平台，但搜索尾号 4242 默认全平台命中两条
-    const searched = filterAiAccounts(views, {
+    // 当前在 Claude 平台，搜索尾号 4242 仅命中本平台账号，不串台到 ChatGPT
+    const scopedSearch = filterAiAccounts(views, {
       view: "claude",
       modeFilter: "all",
       searchQuery: "4242",
     });
-    expect(searched.map((v) => v.subscriptionId)).toEqual(["s1", "s2"]);
+    expect(scopedSearch.map((v) => v.subscriptionId)).toEqual(["s1"]);
+
+    // 切到「全部账号」视图后，搜索尾号 4242 跨平台命中两条
+    const globalSearch = filterAiAccounts(views, {
+      view: "all",
+      modeFilter: "all",
+      searchQuery: "4242",
+    });
+    expect(globalSearch.map((v) => v.subscriptionId)).toEqual(["s1", "s2"]);
 
     // 仅筛选拼车
     const carpoolOnly = filterAiAccounts(views, {

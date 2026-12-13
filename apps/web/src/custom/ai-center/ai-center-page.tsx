@@ -4,12 +4,12 @@
  * 架构与约束：
  * - 自己渲染全站 <Header />，布局参考拼车页并适配浅深主题。
  * - 桌面左侧 sticky 平台侧栏 + 快捷筛选（全部拼车 / 7天临期 / 已过期），手机顶部下拉切换平台。
+ * - 手动搜索始终限制在当前平台/快捷栏目；全部账号为全局搜索；点击卡名/尾号反查显式切到「全部账号」并清除套餐/用途筛选。
+ * - 平台视图动态列出实际套餐精确筛选，总览/快捷视图按美元标价档筛选；支持「套餐标价」共享覆盖弹窗与标价排序切换。
  * - React Query 缓存与上次所选平台均按当前登录用户隔离，不本地持久化明文隐私。
- * - 切回页面 / 窗口重新聚焦自动刷新，确保拼车与订阅页改动及时同步。
  * - 409 乐观锁冲突保留草稿并提供显式重载；写入使用 ref + mutation 双重防双提交。
  */
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Header } from "@/components/header";
 import { toast } from "@/components/ui/sonner";
@@ -17,33 +17,18 @@ import type { CarpoolCurrencyRates } from "@/custom/carpool/carpool-amounts";
 import { useExchangeRates } from "@/hooks/use-exchange-rates";
 import { useSettings } from "@/hooks/use-settings";
 import { useZonedToday } from "@/hooks/use-zoned-today";
-import { getProductCurrentUserId, subscribeProductSession } from "@/services/product-session";
+import type { AiLink, AiPlanPrice } from "./api";
 import {
-  aiCenterStateQueryKey,
-  fetchAiCenterState,
-  isAiCenterConflictError,
-  saveAiCenterState,
-  type AiCenterState,
-  type AiLink,
-  type AiPlatform,
-  type SaveAiCenterStateInput,
-} from "./api";
-import {
-  computeAccountsSummaryCost,
-  filterAccountsByView,
-  filterAiAccounts,
   isAiLinkDraftDirty,
-  normalizePlatformOrder,
   readLastSelectedView,
-  resolveAiAccountView,
   resolveValidViewId,
-  sortAiAccounts,
   toAiLinkDraft,
   validateAndBuildAiLink,
   writeLastSelectedView,
   type AccountModeFilter,
   type AiCenterViewId,
   type AiLinkDraft,
+  type PriceSortOrder,
 } from "./ai-center-model";
 import {
   runAddPlatform,
@@ -52,6 +37,12 @@ import {
   runRenamePlatform,
   runTogglePinPlatform,
 } from "./use-ai-center-platform-actions";
+import {
+  getScopeLabel,
+  useAiCenterDerivedView,
+  useAiCenterState,
+  useCurrentUserId,
+} from "./use-ai-center-state";
 import { AccountRow } from "./account-row";
 import {
   AiCenterConflictBanner,
@@ -64,14 +55,8 @@ import {
 } from "./ai-center-toolbar";
 import { CostSummaryBar } from "./cost-summary-bar";
 import { LinkSubscriptionsDialog } from "./link-subscriptions-dialog";
-import {
-  MobilePlatformBar,
-  PlatformManageDialog,
-  PlatformSidebar,
-  type SidebarCounts,
-} from "./platform-sidebar";
-
-const DEFAULT_CONFLICT_MESSAGE = "数据已被其他页面或操作更新，请先加载最新数据后再保存";
+import { PlanPriceDialog } from "./plan-price-dialog";
+import { MobilePlatformBar, PlatformManageDialog, PlatformSidebar } from "./platform-sidebar";
 
 interface EditingAccountSession {
   subscriptionId: string;
@@ -85,26 +70,10 @@ type PendingDraftAction =
   | { type: "lookup"; query: string }
   | { type: "edit-other"; subscriptionId: string }
   | { type: "collapse-row"; subscriptionId: string }
-  | { type: "cancel-edit" };
-
-function useCurrentUserId(): string | null {
-  return useSyncExternalStore(
-    subscribeProductSession,
-    getProductCurrentUserId,
-    () => null,
-  );
-}
-
-function getScopeLabel(view: AiCenterViewId, platforms: readonly AiPlatform[]): string {
-  if (view === "all") return "全部账号";
-  if (view === "carpool") return "全部拼车";
-  if (view === "expiring") return "7天临期";
-  if (view === "expired") return "已过期";
-  return platforms.find((p) => p.id === view)?.name ?? "当前平台";
-}
+  | { type: "cancel-edit" }
+  | { type: "open-plan-prices" };
 
 export default function AiCenterPage() {
-  const queryClient = useQueryClient();
   const userId = useCurrentUserId();
   const { data: settings } = useSettings();
   const timeZone = settings?.timezone ?? "UTC";
@@ -112,33 +81,29 @@ export default function AiCenterPage() {
   const { rates, convert, error: ratesError } = useExchangeRates();
   const exchange: CarpoolCurrencyRates = { rates, convert };
 
-  const queryKey = useMemo(() => aiCenterStateQueryKey(userId), [userId]);
-
-  const stateQuery = useQuery({
-    queryKey,
-    queryFn: fetchAiCenterState,
-    staleTime: 0,
-    refetchOnMount: "always",
-    refetchOnWindowFocus: true,
-    refetchOnReconnect: true,
-  });
-
-  useEffect(() => {
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        void queryClient.invalidateQueries({ queryKey });
-      }
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, [queryClient, queryKey]);
+  const {
+    stateQuery,
+    state,
+    platforms,
+    links,
+    subscriptions,
+    planPrices,
+    saving,
+    pageConflictMessage,
+    setPageConflictMessage,
+    reloadingLatest,
+    commitState,
+    fetchAndSyncLatest,
+  } = useAiCenterState(userId);
 
   const [selectedView, setSelectedView] = useState<AiCenterViewId>(
     () => readLastSelectedView(userId) ?? "all",
   );
   const [searchQuery, setSearchQuery] = useState("");
-  const [searchAllPlatforms, setSearchAllPlatforms] = useState(true);
   const [modeFilter, setModeFilter] = useState<AccountModeFilter>("all");
+  const [planFilter, setPlanFilter] = useState("all");
+  const [priceTierFilter, setPriceTierFilter] = useState("all");
+  const [priceSortOrder, setPriceSortOrder] = useState<PriceSortOrder>("desc");
   const [privacyMode, setPrivacyMode] = useState(false);
   const [expandedSubId, setExpandedSubId] = useState<string | null>(null);
 
@@ -149,13 +114,14 @@ export default function AiCenterPage() {
   const [manageDialogOpen, setManageDialogOpen] = useState(false);
   const [manageConflictMessage, setManageConflictMessage] = useState<string | null>(null);
 
+  const [planPriceDialogOpen, setPlanPriceDialogOpen] = useState(false);
+  const [planPriceDialogRevision, setPlanPriceDialogRevision] = useState<number | null>(null);
+  const [planPriceConflictMessage, setPlanPriceConflictMessage] = useState<string | null>(null);
+  const [planPriceReloadVersion, setPlanPriceReloadVersion] = useState(0);
+
   const [editingAccount, setEditingAccount] = useState<EditingAccountSession | null>(null);
   const [editConflictMessage, setEditConflictMessage] = useState<string | null>(null);
   const [pendingDraftAction, setPendingDraftAction] = useState<PendingDraftAction | null>(null);
-
-  const [pageConflictMessage, setPageConflictMessage] = useState<string | null>(null);
-  const [reloadingLatest, setReloadingLatest] = useState(false);
-  const submittingRef = useRef(false);
 
   const hasUnsavedDraft = Boolean(
     editingAccount && isAiLinkDraftDirty(editingAccount.draft, editingAccount.initialDraft),
@@ -171,11 +137,13 @@ export default function AiCenterPage() {
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [hasUnsavedDraft]);
 
-  // 切换登录用户时，恢复对应用户的上次视图并清理内存态隐私与草稿。
+  // 切换登录用户时，恢复对应用户的上次视图并清理内存态隐私、筛选与草稿。
   useEffect(() => {
     setSelectedView(readLastSelectedView(userId) ?? "all");
     setSearchQuery("");
     setModeFilter("all");
+    setPlanFilter("all");
+    setPriceTierFilter("all");
     setExpandedSubId(null);
     setEditingAccount(null);
     setEditConflictMessage(null);
@@ -184,32 +152,28 @@ export default function AiCenterPage() {
     setLinkConflictMessage(null);
     setManageDialogOpen(false);
     setManageConflictMessage(null);
+    setPlanPriceDialogOpen(false);
+    setPlanPriceConflictMessage(null);
     setPageConflictMessage(null);
-  }, [userId]);
-
-  const saveMutation = useMutation({
-    mutationFn: (input: SaveAiCenterStateInput) => saveAiCenterState(input),
-  });
-
-  const state = stateQuery.data;
-  const platforms = useMemo(
-    () => normalizePlatformOrder(state?.platforms ?? []),
-    [state?.platforms],
-  );
-  const links = useMemo(() => state?.links ?? [], [state?.links]);
-  const subscriptions = useMemo(() => state?.subscriptions ?? [], [state?.subscriptions]);
+  }, [userId, setPageConflictMessage]);
 
   const activeView = useMemo(
     () => resolveValidViewId(selectedView, platforms),
     [platforms, selectedView],
   );
 
+  const resetAllFilters = () => {
+    setSearchQuery("");
+    setModeFilter("all");
+    setPlanFilter("all");
+    setPriceTierFilter("all");
+  };
+
   const applyViewSelection = (view: AiCenterViewId) => {
     setSelectedView(view);
     writeLastSelectedView(userId, view);
-    // 切换平台或快捷筛选时清理全局搜索与冲突的自用/拼车过滤，确保看到目标视图下的全部账号。
-    setSearchQuery("");
-    setModeFilter("all");
+    // 切换平台或快捷筛选时清空查询和所有筛选条件，确保无残留过滤。
+    resetAllFilters();
   };
 
   const handleSelectView = (view: AiCenterViewId) => {
@@ -223,10 +187,13 @@ export default function AiCenterPage() {
 
   const applyLookupQuery = (query: string) => {
     if (privacyMode) return;
+    // 点击卡名/尾号执行跨平台反查：显式切到「全部账号」并清除套餐、标价档与用途限制。
+    setSelectedView("all");
+    writeLastSelectedView(userId, "all");
     setSearchQuery(query);
-    setSearchAllPlatforms(true);
-    // 卡号反查应覆盖自用与拼车全部账号，清除原有用途限制。
     setModeFilter("all");
+    setPlanFilter("all");
+    setPriceTierFilter("all");
   };
 
   const handleLookupQuery = (query: string) => {
@@ -244,175 +211,95 @@ export default function AiCenterPage() {
       const next = !prev;
       if (next) {
         setSearchQuery("");
+        setPlanFilter("all");
         setPendingDraftAction(null);
       }
       return next;
     });
   };
 
-  const platformById = useMemo(
-    () => new Map(platforms.map((platform) => [platform.id, platform])),
-    [platforms],
-  );
-  const subscriptionById = useMemo(
-    () => new Map(subscriptions.map((sub) => [sub.id, sub])),
-    [subscriptions],
-  );
+  const {
+    activePlatform,
+    allAccounts,
+    unlinkedSubscriptions,
+    sidebarCounts,
+    platformPlanOptions,
+    priceTierOptions,
+    effectivePlanFilter,
+    effectivePriceTierFilter,
+    effectiveSearchQuery,
+    filteredAccounts,
+    scopeSummary,
+    filteredSummary,
+    hasActiveNonSearchFilters,
+    isFiltered,
+    showPlatformTag,
+  } = useAiCenterDerivedView({
+    platforms,
+    links,
+    subscriptions,
+    planPrices,
+    today,
+    exchange,
+    activeView,
+    privacyMode,
+    searchQuery,
+    modeFilter,
+    planFilter,
+    priceTierFilter,
+    priceSortOrder,
+  });
 
-  const allAccounts = useMemo(() => {
-    const resolved = [];
-    for (const link of links) {
-      const sub = subscriptionById.get(link.subscriptionId);
-      if (!sub) continue;
-      resolved.push(resolveAiAccountView(link, sub, platformById.get(link.platformId), today));
+  useEffect(() => {
+    if (!state) return;
+    if (planFilter !== "all" && effectivePlanFilter === "all") {
+      setPlanFilter("all");
     }
-    return sortAiAccounts(resolved);
-  }, [links, platformById, subscriptionById, today]);
-
-  const unlinkedSubscriptions = useMemo(() => {
-    const linkedIds = new Set(links.map((l) => l.subscriptionId));
-    return subscriptions.filter((sub) => !linkedIds.has(sub.id));
-  }, [links, subscriptions]);
-
-  const sidebarCounts: SidebarCounts = useMemo(() => {
-    const byPlatform: Record<string, number> = {};
-    for (const platform of platforms) {
-      byPlatform[platform.id] = 0;
+    if (priceTierFilter !== "all" && effectivePriceTierFilter === "all") {
+      setPriceTierFilter("all");
     }
-    let carpool = 0;
-    let expiring = 0;
-    let expired = 0;
-    for (const account of allAccounts) {
-      byPlatform[account.platformId] = (byPlatform[account.platformId] ?? 0) + 1;
-      if (account.isCarpoolActive) carpool += 1;
-      if (account.isExpiringSoon) expiring += 1;
-      if (account.effectiveStatus === "expired") expired += 1;
-    }
-    return { all: allAccounts.length, carpool, expiring, expired, byPlatform };
-  }, [allAccounts, platforms]);
+  }, [effectivePlanFilter, effectivePriceTierFilter, planFilter, priceTierFilter, state]);
 
-  const scopeAccounts = useMemo(
-    () => filterAccountsByView(allAccounts, activeView),
-    [activeView, allAccounts],
-  );
-
-  const effectiveSearchQuery = privacyMode ? "" : searchQuery;
-
-  const filteredAccounts = useMemo(
-    () =>
-      filterAiAccounts(allAccounts, {
-        view: activeView,
-        modeFilter,
-        searchQuery: effectiveSearchQuery,
-        searchAllPlatforms,
-      }),
-    [activeView, allAccounts, effectiveSearchQuery, modeFilter, searchAllPlatforms],
-  );
-
-  const scopeSummary = useMemo(
-    () => computeAccountsSummaryCost(scopeAccounts, exchange),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [scopeAccounts, rates, convert],
-  );
-
-  const filteredSummary = useMemo(
-    () => computeAccountsSummaryCost(filteredAccounts, exchange),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [filteredAccounts, rates, convert],
-  );
-
-  const hasSearch = effectiveSearchQuery.trim().length > 0;
-  const isFiltered = hasSearch || modeFilter !== "all";
-  const showPlatformTag =
-    activeView === "all" ||
-    activeView === "carpool" ||
-    activeView === "expiring" ||
-    activeView === "expired" ||
-    (hasSearch && searchAllPlatforms);
-
-  const applySavedStateLocally = (
-    nextPlatforms: AiPlatform[],
-    nextLinks: AiLink[],
-    nextRevision: number,
+  const reloadLatestState = async (
+    context: "edit" | "link" | "manage" | "plan-prices" | "page",
   ) => {
-    queryClient.setQueryData<AiCenterState>(queryKey, (current) =>
-      current
-        ? { ...current, revision: nextRevision, platforms: nextPlatforms, links: nextLinks }
-        : current,
-    );
-    void queryClient.invalidateQueries({ queryKey });
-  };
+    const latest = await fetchAndSyncLatest();
+    if (!latest) return;
 
-  const commitState = async (
-    input: SaveAiCenterStateInput,
-    options: { successMessage: string; onConflict: (message: string) => void },
-  ): Promise<{ ok: true; revision: number } | { ok: false }> => {
-    if (submittingRef.current || saveMutation.isPending) return { ok: false };
-    submittingRef.current = true;
-    try {
-      const result = await saveMutation.mutateAsync(input);
-      applySavedStateLocally(input.platforms, input.links, result.revision);
-      setPageConflictMessage(null);
-      toast.success(options.successMessage);
-      return { ok: true, revision: result.revision };
-    } catch (error: unknown) {
-      if (isAiCenterConflictError(error)) {
-        const message = error.message || DEFAULT_CONFLICT_MESSAGE;
-        options.onConflict(message);
-        toast.error("保存冲突", { description: message });
-        return { ok: false };
-      }
-      toast.error("保存失败", {
-        description: error instanceof Error ? error.message : "请稍后重试",
-      });
-      return { ok: false };
-    } finally {
-      submittingRef.current = false;
-    }
-  };
-
-  const reloadLatestState = async (context: "edit" | "link" | "manage" | "page") => {
-    if (reloadingLatest) return;
-    setReloadingLatest(true);
-    try {
-      const latest = await fetchAiCenterState();
-      queryClient.setQueryData(queryKey, latest);
-      setPageConflictMessage(null);
-
-      if (context === "edit" && editingAccount) {
-        const latestLink = latest.links.find((l) => l.subscriptionId === editingAccount.subscriptionId);
-        if (!latestLink) {
-          setEditingAccount(null);
-          setEditConflictMessage(null);
-          toast.error("账号已不在 AI 中心", { description: "该账号已被其他操作移出，已退出编辑。" });
-          return;
-        }
-        const latestDraft = toAiLinkDraft(latestLink);
-        setEditingAccount({
-          subscriptionId: latestLink.subscriptionId,
-          revision: latest.revision,
-          initialDraft: latestDraft,
-          draft: latestDraft,
-        });
+    if (context === "edit" && editingAccount) {
+      const latestLink = latest.links.find((l) => l.subscriptionId === editingAccount.subscriptionId);
+      if (!latestLink) {
+        setEditingAccount(null);
         setEditConflictMessage(null);
-        setPendingDraftAction(null);
+        toast.error("账号已不在 AI 中心", {
+          description: "该账号已被其他操作移出，已退出编辑。",
+        });
+        return;
       }
-
-      if (context === "link") {
-        setLinkDialogRevision(latest.revision);
-        setLinkConflictMessage(null);
-      }
-      if (context === "manage") {
-        setManageConflictMessage(null);
-      }
-      toast.success("已加载最新数据");
-    } catch (error: unknown) {
-      toast.error("刷新失败", {
-        description: error instanceof Error ? error.message : "请稍后重试",
+      const latestDraft = toAiLinkDraft(latestLink);
+      setEditingAccount({
+        subscriptionId: latestLink.subscriptionId,
+        revision: latest.revision,
+        initialDraft: latestDraft,
+        draft: latestDraft,
       });
-    } finally {
-      setReloadingLatest(false);
+      setEditConflictMessage(null);
+      setPendingDraftAction(null);
     }
+
+    if (context === "link") {
+      setLinkDialogRevision(latest.revision);
+      setLinkConflictMessage(null);
+    }
+    if (context === "manage") {
+      setManageConflictMessage(null);
+    }
+    if (context === "plan-prices") {
+      setPlanPriceDialogRevision(latest.revision);
+      setPlanPriceConflictMessage(null);
+      setPlanPriceReloadVersion((prev) => prev + 1);
+    }
+    toast.success("已加载最新数据");
   };
 
   const openEditSession = (subscriptionId: string) => {
@@ -454,6 +341,23 @@ export default function AiCenterPage() {
     setPendingDraftAction(null);
   };
 
+  const openPlanPriceDialogNow = () => {
+    setEditingAccount(null);
+    setEditConflictMessage(null);
+    setPlanPriceDialogRevision(state?.revision ?? 0);
+    setPlanPriceConflictMessage(null);
+    setPlanPriceDialogOpen(true);
+  };
+
+  const handleOpenPlanPriceDialog = () => {
+    if (hasUnsavedDraft) {
+      setPendingDraftAction({ type: "open-plan-prices" });
+      return;
+    }
+    setPendingDraftAction(null);
+    openPlanPriceDialogNow();
+  };
+
   const confirmDiscardAndContinue = () => {
     const action = pendingDraftAction;
     setEditingAccount(null);
@@ -468,6 +372,8 @@ export default function AiCenterPage() {
       openEditSession(action.subscriptionId);
     } else if (action.type === "collapse-row") {
       setExpandedSubId((prev) => (prev === action.subscriptionId ? null : prev));
+    } else if (action.type === "open-plan-prices") {
+      openPlanPriceDialogNow();
     }
   };
 
@@ -536,6 +442,23 @@ export default function AiCenterPage() {
     return res.ok;
   };
 
+  const handleSavePlanPrices = async (nextPlanPrices: AiPlanPrice[]): Promise<boolean> => {
+    if (!state) return false;
+    const revision = planPriceDialogRevision ?? state.revision;
+    const res = await commitState(
+      { revision, platforms, links, planPrices: nextPlanPrices },
+      {
+        successMessage: "已保存套餐标价",
+        onConflict: (msg) => setPlanPriceConflictMessage(msg),
+      },
+    );
+    if (res.ok) {
+      setPlanPriceDialogRevision(res.revision);
+      setPlanPriceConflictMessage(null);
+    }
+    return res.ok;
+  };
+
   const getPlatformActionCtx = () => ({
     revision: state?.revision,
     platforms,
@@ -560,7 +483,9 @@ export default function AiCenterPage() {
         ) : stateQuery.isError ? (
           <AiCenterErrorState
             message={
-              stateQuery.error instanceof Error ? stateQuery.error.message : "网络或服务异常，请重试"
+              stateQuery.error instanceof Error
+                ? stateQuery.error.message
+                : "网络或服务异常，请重试"
             }
             onRetry={() => void stateQuery.refetch()}
           />
@@ -624,8 +549,6 @@ export default function AiCenterPage() {
                   <AiCenterSearchToolbar
                     searchQuery={effectiveSearchQuery}
                     onSearchChange={setSearchQuery}
-                    searchAllPlatforms={searchAllPlatforms}
-                    onToggleSearchScope={() => setSearchAllPlatforms((prev) => !prev)}
                     modeFilter={modeFilter}
                     onModeFilterChange={setModeFilter}
                     activeView={activeView}
@@ -633,6 +556,19 @@ export default function AiCenterPage() {
                     matchedCount={filteredAccounts.length}
                     privacyMode={privacyMode}
                     onExitPrivacyMode={() => setPrivacyMode(false)}
+                    planFilter={effectivePlanFilter}
+                    onPlanFilterChange={setPlanFilter}
+                    platformPlanOptions={platformPlanOptions}
+                    priceTierFilter={effectivePriceTierFilter}
+                    onPriceTierFilterChange={setPriceTierFilter}
+                    priceTierOptions={priceTierOptions}
+                    priceSortOrder={priceSortOrder}
+                    onTogglePriceSort={() =>
+                      setPriceSortOrder((prev) => (prev === "desc" ? "asc" : "desc"))
+                    }
+                    onOpenPlanPriceDialog={handleOpenPlanPriceDialog}
+                    hasActiveNonSearchFilters={hasActiveNonSearchFilters}
+                    onResetAllFilters={resetAllFilters}
                   />
 
                   {pendingDraftAction && hasUnsavedDraft ? (
@@ -647,13 +583,14 @@ export default function AiCenterPage() {
                     />
                   ) : hasUnsavedDraft &&
                     editingAccount &&
-                    !filteredAccounts.some((a) => a.subscriptionId === editingAccount.subscriptionId) ? (
+                    !filteredAccounts.some(
+                      (a) => a.subscriptionId === editingAccount.subscriptionId,
+                    ) ? (
                     <UnsavedDraftGuardBanner
                       message="当前有未保存的账号编辑草稿（已被当前筛选隐藏）。"
                       confirmLabel="放弃草稿"
                       onKeepEditing={() => {
-                        setSearchQuery("");
-                        setModeFilter("all");
+                        resetAllFilters();
                         setSelectedView("all");
                         setExpandedSubId(editingAccount.subscriptionId);
                       }}
@@ -668,10 +605,7 @@ export default function AiCenterPage() {
                     <AiCenterFilteredEmptyState
                       isFiltered={isFiltered}
                       scopeLabel={scopeLabel}
-                      onResetFilters={() => {
-                        setSearchQuery("");
-                        setModeFilter("all");
-                      }}
+                      onResetFilters={resetAllFilters}
                       onOpenLinkDialog={openLinkDialog}
                     />
                   ) : (
@@ -695,7 +629,7 @@ export default function AiCenterPage() {
                             onLookupQuery={handleLookupQuery}
                             editingDraft={isThisEditing ? editingAccount.draft : null}
                             hasUnsavedDraft={isThisEditing && hasUnsavedDraft}
-                            saving={saveMutation.isPending}
+                            saving={saving}
                             conflictMessage={isThisEditing ? editConflictMessage : null}
                             reloadingLatest={reloadingLatest}
                             onStartEdit={() => startEditingAccount(account.subscriptionId)}
@@ -732,7 +666,7 @@ export default function AiCenterPage() {
           today={today}
           privacyMode={privacyMode}
           onTogglePrivacyMode={handleTogglePrivacy}
-          saving={saveMutation.isPending}
+          saving={saving}
           conflictMessage={linkConflictMessage}
           reloadingLatest={reloadingLatest}
           onReloadLatest={() => void reloadLatestState("link")}
@@ -747,7 +681,7 @@ export default function AiCenterPage() {
           }}
           platforms={platforms}
           countsByPlatform={sidebarCounts.byPlatform}
-          saving={saveMutation.isPending}
+          saving={saving}
           conflictMessage={manageConflictMessage}
           reloadingLatest={reloadingLatest}
           onReloadLatest={() => void reloadLatestState("manage")}
@@ -756,6 +690,26 @@ export default function AiCenterPage() {
           onTogglePin={(id) => runTogglePinPlatform(getPlatformActionCtx(), id)}
           onMovePlatform={(id, direction) => runMovePlatform(getPlatformActionCtx(), id, direction)}
           onDeletePlatform={(id) => runDeletePlatform(getPlatformActionCtx(), id)}
+        />
+
+        <PlanPriceDialog
+          open={planPriceDialogOpen}
+          onOpenChange={(open) => {
+            setPlanPriceDialogOpen(open);
+            if (!open) setPlanPriceConflictMessage(null);
+          }}
+          platforms={platforms}
+          accounts={allAccounts}
+          planPrices={planPrices}
+          activePlatform={activePlatform}
+          privacyMode={privacyMode}
+          onExitPrivacyMode={() => setPrivacyMode(false)}
+          saving={saving}
+          conflictMessage={planPriceConflictMessage}
+          reloadingLatest={reloadingLatest}
+          reloadVersion={planPriceReloadVersion}
+          onReloadLatest={() => void reloadLatestState("plan-prices")}
+          onSavePlanPrices={handleSavePlanPrices}
         />
       </main>
     </>

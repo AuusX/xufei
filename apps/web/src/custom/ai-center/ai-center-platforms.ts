@@ -21,6 +21,10 @@ export type AiCenterViewId = BuiltInViewId | (string & {});
 const BUILT_IN_VIEWS = new Set<string>(["all", "carpool", "expiring", "expired"]);
 const LAST_VIEW_STORAGE_PREFIX = "ai-center:last-view:";
 
+export function isPlatformView(view: AiCenterViewId): boolean {
+  return !BUILT_IN_VIEWS.has(view);
+}
+
 export function isAiAccountStatus(value: string | undefined): value is AiAccountStatus {
   return typeof value === "string" && (AI_ACCOUNT_STATUSES as readonly string[]).includes(value);
 }

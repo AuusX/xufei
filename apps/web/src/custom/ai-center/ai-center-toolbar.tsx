@@ -1,10 +1,32 @@
 /**
- * AI 中心顶部标题栏、全平台搜索与自用/拼车筛选工具栏、草稿守卫条与空态卡片。
+ * AI 中心顶部标题栏、当前栏目搜索/套餐/标价档筛选与排序工具栏、草稿守卫条与空态卡片。
  */
-import { AlertTriangle, Bot, Eye, EyeOff, Link2, Loader2, RefreshCw, Search, Sparkles, X } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
+  Bot,
+  Eye,
+  EyeOff,
+  Link2,
+  Loader2,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Tag,
+  X,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type { AccountModeFilter, AiCenterViewId } from "./ai-center-model";
+import {
+  formatUsdCents,
+  isPlatformView,
+  type AccountModeFilter,
+  type AiCenterViewId,
+  type PlatformPlanFilterOption,
+  type PriceSortOrder,
+  type PriceTierFilterOption,
+} from "./ai-center-model";
 
 interface AiCenterHeaderBarProps {
   privacyMode: boolean;
@@ -89,8 +111,6 @@ export function AiCenterHeaderBar({
 interface AiCenterSearchToolbarProps {
   searchQuery: string;
   onSearchChange: (value: string) => void;
-  searchAllPlatforms: boolean;
-  onToggleSearchScope: () => void;
   modeFilter: AccountModeFilter;
   onModeFilterChange: (mode: AccountModeFilter) => void;
   activeView: AiCenterViewId;
@@ -98,13 +118,22 @@ interface AiCenterSearchToolbarProps {
   matchedCount: number;
   privacyMode: boolean;
   onExitPrivacyMode: () => void;
+  planFilter: string;
+  onPlanFilterChange: (value: string) => void;
+  platformPlanOptions: readonly PlatformPlanFilterOption[];
+  priceTierFilter: string;
+  onPriceTierFilterChange: (value: string) => void;
+  priceTierOptions: readonly PriceTierFilterOption[];
+  priceSortOrder: PriceSortOrder;
+  onTogglePriceSort: () => void;
+  onOpenPlanPriceDialog: () => void;
+  hasActiveNonSearchFilters: boolean;
+  onResetAllFilters: () => void;
 }
 
 export function AiCenterSearchToolbar({
   searchQuery,
   onSearchChange,
-  searchAllPlatforms,
-  onToggleSearchScope,
   modeFilter,
   onModeFilterChange,
   activeView,
@@ -112,9 +141,21 @@ export function AiCenterSearchToolbar({
   matchedCount,
   privacyMode,
   onExitPrivacyMode,
+  planFilter,
+  onPlanFilterChange,
+  platformPlanOptions,
+  priceTierFilter,
+  onPriceTierFilterChange,
+  priceTierOptions,
+  priceSortOrder,
+  onTogglePriceSort,
+  onOpenPlanPriceDialog,
+  hasActiveNonSearchFilters,
+  onResetAllFilters,
 }: AiCenterSearchToolbarProps) {
   const effectiveQuery = privacyMode ? "" : searchQuery;
   const hasSearch = effectiveQuery.trim().length > 0;
+  const onPlatformView = isPlatformView(activeView);
 
   return (
     <div className="space-y-1.5 sm:space-y-2">
@@ -132,7 +173,9 @@ export function AiCenterSearchToolbar({
             placeholder={
               privacyMode
                 ? "隐私模式已隐藏搜索，点击「显示明文」恢复"
-                : "搜索邮箱、别名、卡名/尾号或套餐…"
+                : activeView === "all"
+                  ? "搜索全部账号的邮箱、别名、卡名/尾号或套餐…"
+                  : `在「${scopeLabel}」内搜索邮箱、别名、卡名/尾号或套餐…`
             }
             className="h-9 pr-8 pl-8 text-sm"
           />
@@ -177,6 +220,89 @@ export function AiCenterSearchToolbar({
         </div>
       </div>
 
+      {/* 紧凑筛选与标价排序条：平台视图按实际套餐精确筛选，总览/快捷视图按美元标价档筛选 */}
+      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+        <div className="min-w-0 flex-1 basis-40 sm:max-w-64 sm:flex-initial">
+          {onPlatformView ? (
+            <select
+              aria-label="按套餐筛选"
+              value={planFilter}
+              onChange={(e) => onPlanFilterChange(e.target.value)}
+              className="h-8 w-full min-w-0 rounded-lg border border-input bg-card px-2.5 text-xs font-medium text-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <option value="all">全部套餐</option>
+              {platformPlanOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.isUnset || opt.isHiddenCustom
+                    ? `${opt.label}（${opt.count}）`
+                    : opt.usdCents !== null
+                      ? `${opt.label} · 标价 ${formatUsdCents(opt.usdCents)}（${opt.count}）`
+                      : `${opt.label} · 未定价（${opt.count}）`}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <select
+              aria-label="按标价档筛选"
+              value={priceTierFilter}
+              onChange={(e) => onPriceTierFilterChange(e.target.value)}
+              className="h-8 w-full min-w-0 rounded-lg border border-input bg-card px-2.5 text-xs font-medium text-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <option value="all">全部标价</option>
+              {priceTierOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}（{opt.count}）
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          aria-label="切换套餐标价排序"
+          title="正常账号按套餐美元标价排序（已过期与7天临期优先，未定价双向置后）"
+          className="h-8 shrink-0 px-2.5 text-xs"
+          onClick={onTogglePriceSort}
+        >
+          {priceSortOrder === "desc" ? (
+            <>
+              <ArrowDownWideNarrow className="mr-1 h-3.5 w-3.5" />
+              标价高→低
+            </>
+          ) : (
+            <>
+              <ArrowUpNarrowWide className="mr-1 h-3.5 w-3.5" />
+              标价低→高
+            </>
+          )}
+        </Button>
+
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-8 shrink-0 px-2.5 text-xs"
+          title="管理同平台同套餐的共享美元标价（仅用于筛选与排序）"
+          onClick={onOpenPlanPriceDialog}
+        >
+          <Tag className="mr-1 h-3.5 w-3.5" />
+          套餐标价
+        </Button>
+
+        {hasActiveNonSearchFilters ? (
+          <button
+            type="button"
+            onClick={onResetAllFilters}
+            className="shrink-0 px-1.5 py-1 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+          >
+            重置筛选
+          </button>
+        ) : null}
+      </div>
+
       {privacyMode ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground">
           <span>隐私模式已清空搜索词，并暂停编辑、复制与外链跳转。</span>
@@ -191,20 +317,11 @@ export function AiCenterSearchToolbar({
       ) : hasSearch ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-primary/5 px-3 py-1.5 text-xs">
           <span className="min-w-0 truncate text-foreground">
-            {searchAllPlatforms ? "全平台搜索" : `在「${scopeLabel}」内搜索`}「
+            在「{scopeLabel}」内搜索「
             <strong className="font-medium">{effectiveQuery.trim()}</strong>」· 命中 {matchedCount}{" "}
             个账号
           </span>
           <div className="flex shrink-0 items-center gap-2">
-            {activeView !== "all" ? (
-              <button
-                type="button"
-                onClick={onToggleSearchScope}
-                className="text-primary underline-offset-2 hover:underline"
-              >
-                {searchAllPlatforms ? `仅看${scopeLabel}` : "切换全平台搜索"}
-              </button>
-            ) : null}
             <button
               type="button"
               onClick={() => onSearchChange("")}
