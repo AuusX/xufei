@@ -168,23 +168,43 @@ workflow 会把结果 push 到该审查分支。核对差异、补丁、配置�
 
 ## 7.5 本仓库的自定义功能：AI 中心（Cloudflare 专用）
 
-AI 中心提供多平台 AI 账号归档、邮箱/卡名/尾号反查、有效到期与拼车费用核算视图，**仅在 Cloudflare Worker 运行面启用**：前端 `/ai-center` 导航入口通过 `isCloudflareRuntime` 控制显示，后端仅提供 `GET /api/custom/ai-center/state` 与 `PUT /api/custom/ai-center/state`（由 `patches/0002-mount-carpool-routes.patch` 在 `apps/worker/src/index.ts` 挂载、纳入同源 CSRF 校验并从 `workerProductRouteManifest` 排除；前端路由、导航与 `/subscriptions?aiSubscriptionId=` 详情深链由 `patches/0001-register-carpool-nav.patch` 接入 `App.tsx`、`header.tsx`、`pages/subscriptions.tsx`）。
+AI 中心提供多平台 AI 账号归档、作用域搜索与信用卡反查、套餐筛选/标价排序、有效到期与拼车费用核算视图，**仅在 Cloudflare Worker 运行面启用**：前端 `/ai-center` 导航入口通过 `isCloudflareRuntime` 控制显示，后端仅提供 `GET /api/custom/ai-center/state` 与 `PUT /api/custom/ai-center/state`（由 `patches/0002-mount-carpool-routes.patch` 在 `apps/worker/src/index.ts` 挂载、纳入同源 CSRF 校验并从 `workerProductRouteManifest` 排除；前端路由、导航与 `/subscriptions?aiSubscriptionId=` 详情深链由 `patches/0001-register-carpool-nav.patch` 接入 `App.tsx`、`header.tsx`、`pages/subscriptions.tsx`）。
 
 ### 核心语义与边界
 
-- **AI 关联不改原数据**：关联、编辑元数据或移出 AI 中心仅原子写入 3 张 `ai_center_*` 表（受 `revision` 乐观锁与 `subscriptions.user_id` 归属守卫保护），**绝不修改或删除**上游 `subscriptions`、家庭共享 `cost_sharing_json` 或 `carpool_*` 表中的任何数据。可选覆盖字段留空时实时跟随拼车/订阅自动提取值，不固化覆盖。
+- **AI 关联不改原数据**：关联、编辑元数据、配置套餐标价或移出 AI 中心仅原子写入 4 张 `ai_center_*` 表（受 `revision` 乐观锁与 `subscriptions.user_id` 归属守卫保护），**绝不修改或删除**上游 `subscriptions`、家庭共享 `cost_sharing_json` 或 `carpool_*` 表中的任何数据。可选覆盖字段留空时实时跟随拼车/订阅自动提取值，不固化覆盖。
+- **搜索作用域、筛选与排序**：
+  - **搜索范围**：平台视图与快捷栏目（如拼车、即将到期、已过期）下的手动搜索**仅限当前栏目范围**；**全部账号**视图下手动搜索为**全局**范围；点击信用卡触发的反查为**跨平台**检索。
+  - **筛选方式**：平台内按**实际套餐精确筛选**；全部账号按**美元月标价分档**筛选（`$10–20`、`$100`、`$200`、`其他`、`未定价`）。
+  - **排序规则**：**已过期及 7 日内临期**账号优先展示；其余正常账号默认按美元月标价**降序**排列，可切换为**升序**。
+- **套餐美元月标价规则**：
+  - **仅用于筛选排序，不换算实付成本**：标价仅作为展示档位与排序依据，不换算也不替代实付成本；例如 Gemini Pro 实付 `720 JPY` 仍归 `$20` 档，统计汇总与拼车金额口径不变。
+  - **共享、匹配与覆盖**：同用户、同平台 ID、同套餐名共享同一条标价，按规范化名称匹配；**手动覆盖优先**，留空即恢复本地预设；未知套餐或多档歧义套餐需手动指定（未指定前归入「未定价」）。
+- **状态接口扩展**：`GET /api/custom/ai-center/state` 新增 `planPrices` 数组（元素结构 `{ platformId, plan, usdCents }`）；`PUT /api/custom/ai-center/state` 中 `planPrices` 为可选字段，不传时保留未删除平台的自定义配置，显式传入 `[]` 时清空全部自定义标价。
 - **无额度管理与敏感凭据拦截**：AI 中心**不管理** API 额度/用量配额，也不保存密码、CVV、完整银行卡号或 API Key/Token（前后端契约拒绝完整卡号与明文凭据；前端隐私模式在视图层严格脱敏邮箱、卡名、尾号、原始订阅名与拼车成员名）。
 - **拼车只读与金额语义**：AI 中心对拼车数据为**只读聚合**（成员微信/邮箱/备注不透传，仅提供前往 `/carpool?planId=...&subscriptionId=...` 与 `/subscriptions?aiSubscriptionId=...` 的跳转）。仅当订阅挂靠至少一个拼车计划且 `enabled=true` 时计为拼车；月均费用、**拼车月均应收（预计应收，非已收）**与预计个人承担均按 `subscriptionId` 去重计算一次（同时挂靠多个计划不重复计费），复用 `carpool-amounts` 口径，排除已过期/暂停/取消与一次性买断，缺失汇率时明确提示暂不可计算，绝不按 1:1 折算。
 
-### 自定义表（3 张 `ai_center_*` 表）
+### 本地公开月价参考（2026-12-13 核对，非实时请求）
 
-均在 `apps/worker/src/custom/ai-center/schema.ts` 通过 `ensureAiCenterSchema` 运行时幂等懒建（另建 2 个排序索引 `idx_ai_center_platform_user_order`、`idx_ai_center_link_user_order`），不占用上游 D1 迁移编号：
+本地预设为静态参考表，运行时**不发实时请求**，默认取**整数美元档价**（官方调价、未知套餐或多档歧义时可手动覆盖）：
+
+| 平台 | 参考套餐 / 档价 | 官方来源链接 |
+|---|---|---|
+| Gemini | Pro `$20`、Ultra 5x `$100`、Ultra 20x `$200` | <https://gemini.google/subscriptions/> |
+| Claude | Pro / Max / Ultra | <https://claude.com/pricing> |
+| ChatGPT | Plus / Pro 100 / Pro 200 / Pro 500 | <https://help.openai.com/en/articles/6950777-what-is-chatgpt-plus>、<https://help.openai.com/en/articles/9793128-what-is-chatgpt-pro> |
+| OpenCode | Go / Go Plus | <https://opencode.ai/go> |
+
+### 自定义表（4 张 `ai_center_*` 表）
+
+均在 `apps/worker/src/custom/ai-center/schema.ts` 通过 `ensureAiCenterSchema` 运行时幂等**增量懒建**（保留原有 3 张表并新增第 4 张 `ai_center_plan_price`，**无上游编号迁移**；除原有 2 个排序索引 `idx_ai_center_platform_user_order`、`idx_ai_center_link_user_order` 外，另建有订阅索引 `idx_ai_center_link_subscription`）：
 
 | 自定义表 | 用途 |
 |---|---|
-| `ai_center_state` | 按 `user_id` 保存乐观锁版本号 `revision` 与创建/更新时间 |
-| `ai_center_platform` | 用户级 AI 平台列表（内置默认平台与自定义平台）、置顶标记与展示顺序 |
-| `ai_center_link` | 订阅与 AI 平台的关联记录及可选覆盖元数据（别名、邮箱、卡名、4 位卡尾号、套餐、登录方式、用途、账号状态） |
+| `ai_center_state` | 原有（3 表之一）：按 `user_id` 保存乐观锁版本号 `revision` 与创建/更新时间 |
+| `ai_center_platform` | 原有（3 表之一）：用户级 AI 平台列表（内置默认平台与自定义平台）、置顶标记与展示顺序 |
+| `ai_center_link` | 原有（3 表之一）：订阅与 AI 平台的关联记录及可选覆盖元数据（别名、邮箱、卡名、4 位卡尾号、套餐、登录方式、用途、账号状态） |
+| `ai_center_plan_price` | **新增（第 4 张）**：按用户、平台 ID 与规范化套餐名保存自定义美元月标价（`usdCents`），供同套餐共享覆盖与筛选排序 |
 
 ---
 
@@ -192,9 +212,11 @@ AI 中心提供多平台 AI 账号归档、邮箱/卡名/尾号反查、有效�
 
 ### 合并前本地验收（离线，不触碰远端 D1 / 不发真实通知）
 
+以下为合并前待执行的本地离线检查入口（实际结果以合并前实测为准）：
+
 - **守卫检查**：`pnpm check:file-lines`（手写文件 ≤ 800 行）、`pnpm check:route-parity`、`pnpm check:deploy`（含离线同步回放 `scripts/sync-renewlet-upstream-replay.test.mjs`）。
-- **Cloudflare 类型与 Worker 真实单测**：`pnpm check:cloudflare`（已包含 `@renewlet/cloudflare` 非性能单测，覆盖普通订阅与续订、0040→0048 本地合成迁移演练 `upgrade-migration.test.ts`、拼车路由/并发写入/定时提醒与全 tick 资源计数 `reminders*.test.ts`，以及 AI 中心本地识别/存储/路由单测 `custom/ai-center/*.test.ts`）。
-- **Web 与共享包单测**：`pnpm --filter @renewlet/shared test:run`、`pnpm --filter @renewlet/client test:run`（含拼车前端与深链单测、AI 中心模型/页面单测及 2 个按需加载弹窗 loader 单测）。
+- **Cloudflare 类型与 Worker 真实单测**：`pnpm check:cloudflare`（包含 `@renewlet/cloudflare` 非性能单测，覆盖普通订阅与续订、0040→0048 本地合成迁移演练 `upgrade-migration.test.ts`、拼车路由/并发写入/定时提醒与全 tick 资源计数 `reminders*.test.ts`，以及 AI 中心本地识别、4 表懒建与 `planPrices` 存储/路由单测 `custom/ai-center/*.test.ts`）。
+- **Web 与共享包单测**：`pnpm --filter @renewlet/shared test:run`、`pnpm --filter @renewlet/client test:run`（覆盖拼车前端与深链单测、AI 中心作用域搜索/套餐标价筛选排序/页面单测及 2 个按需加载弹窗 loader 单测）。
 - **Cloudflare 离线构建与预算校验（不部署）**：`pnpm build:cloudflare`（执行前端构建、CSP 与 `check-client-bundle-budget.mjs` 压缩预算校验，并对 Worker 运行 `wrangler deploy --dry-run`，不会部署到远端）。
 - **本地隔离独立 Playwright E2E（如需跑浏览器验收）**：仅使用独立配置指向本地回环 HTTP 站点，严禁指向生产或远端 Cloudflare 站点（均不污染线上巡检套件 `playwright.cloudflare-check.config.ts`）：
   - 类型检查：`pnpm typecheck:e2e`
@@ -205,8 +227,8 @@ AI 中心提供多平台 AI 账号归档、邮箱/卡名/尾号反查、有效�
 
 ### 备份、升级与回退红线
 
-- **普通应用导出 / 云备份不含自定义表**：Renewlet 的浏览器导入/导出与 WebDAV/S3 云备份（`renewlet-export` v1）仅导出上游表数据（`subscriptions` 及其基础 `cost_sharing_json`、`settings`、`customConfig`、`exchangeRateSnapshots`、私有图标资产），**不包含**任何 `carpool_*`（7 张表）或 `ai_center_*`（3 张表）自定义表。
-- **升级前必须先做完整 D1 SQL 导出**：任何远端升级或排他迁移前，先按 `docs/cloudflare-workers-deploy.zh-CN.md` 执行 `wrangler d1 export` 导出完整 D1（涵盖上游表、全部 `carpool_*` 表及 3 张 `ai_center_*` 表），并妥善保存部署编排器记录的 D1 Time Travel `bookmark` 与旧 Worker `version-id`。
+- **仅全量 D1 备份包含自定义数据（普通导出 / 云备份不含自定义表）**：Renewlet 的浏览器导入/导出与 WebDAV/S3 云备份（`renewlet-export` v1）仅导出上游表数据（`subscriptions` 及其基础 `cost_sharing_json`、`settings`、`customConfig`、`exchangeRateSnapshots`、私有图标资产），**不包含**任何 `carpool_*`（7 张表）或 `ai_center_*`（4 张表，含 `ai_center_plan_price`）自定义表；**只有全量 D1 备份/导出才包含全部自定义数据**。
+- **升级前必须先做完整 D1 SQL 导出**：任何远端升级或排他迁移前，先按 `docs/cloudflare-workers-deploy.zh-CN.md` 执行 `wrangler d1 export` 导出完整 D1（涵盖上游表、全部 `carpool_*` 表及 4 张 `ai_center_*` 表），并妥善保存部署编排器记录的 D1 Time Travel `bookmark` 与旧 Worker `version-id`。
 - **排他迁移后禁止单独回退 Worker**：包含 `_exclusive_` 排他迁移（如 0041/0044/0045/0046）或派生状态回填（v5）的升级落库后，**严禁**在 Cloudflare 控制台或 CLI 中单独回滚 Worker 版本而不恢复 D1；如需回退，必须先审查 checkpoint 之后的所有写入，再使用统一的 `pnpm cloudflare:deploy:recover`（先切维护模式并排空后台任务，D1 restore 成功后才回滚 Worker 与触发器；或用升级前完整 SQL 导出重建替代 D1 后按同一维护优先流程切换）。
 
 ---
