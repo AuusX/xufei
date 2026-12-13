@@ -16,6 +16,7 @@ import type { BillingCycle, CustomCycleUnit, SubscriptionStatus } from "@/types/
 import type { AiAccountStatus, AiLink, AiPlanPrice, AiPlatform, AiSourceSubscription } from "./api";
 import { EXPIRING_WINDOW_DAYS } from "./ai-center-costs";
 import {
+  decodePlanFilterValue,
   HIDDEN_CUSTOM_PLAN_FILTER_VALUE,
   isSafeGenericPlanLabel,
   normalizePlanKey,
@@ -598,7 +599,7 @@ export interface FilterAiAccountsOptions {
   view: AiCenterViewId;
   modeFilter: AccountModeFilter;
   searchQuery: string;
-  /** 平台视图下的精确套餐键筛选（all / __unset__ / __hidden_custom__ / 规范化套餐键）。 */
+  /** 平台视图下的精确套餐筛选值（all / __unset__ / __hidden_custom__ / 编码后套餐键）。 */
   planFilter?: string;
   /** 全部账号或快捷视图下的美元标价档筛选（all / tier:10-20 / tier:100 / tier:200 / exact:<cents> / unpriced）。 */
   priceTierFilter?: string;
@@ -617,6 +618,13 @@ export function filterAiAccounts(
   const onPlatformView = isPlatformView(options.view);
   const planFilter = options.planFilter ?? "all";
   const priceTierFilter = options.priceTierFilter ?? "all";
+  const targetPlanKey =
+    onPlatformView &&
+    planFilter !== "all" &&
+    planFilter !== UNSET_PLAN_FILTER_VALUE &&
+    planFilter !== HIDDEN_CUSTOM_PLAN_FILTER_VALUE
+      ? decodePlanFilterValue(planFilter)
+      : null;
 
   return scoped.filter((item) => {
     if (options.modeFilter === "carpool" && !item.isCarpoolActive) return false;
@@ -628,7 +636,7 @@ export function filterAiAccounts(
       } else if (planFilter === HIDDEN_CUSTOM_PLAN_FILTER_VALUE) {
         if (!item.planKey || isSafeGenericPlanLabel(item.plan.value)) return false;
       } else if (planFilter !== "all") {
-        if (item.planKey !== planFilter) return false;
+        if (!targetPlanKey || item.planKey !== targetPlanKey) return false;
       }
     } else if (priceTierFilter !== "all") {
       if (resolvePriceTier(item.listPrice.usdCents).key !== priceTierFilter) return false;

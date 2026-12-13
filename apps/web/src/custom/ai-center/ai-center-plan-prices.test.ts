@@ -7,12 +7,15 @@ import {
   buildPlatformPlanFilterOptions,
   buildPriceTierFilterOptions,
   computeAccountMonthlyCost,
+  decodePlanFilterValue,
+  encodePlanFilterValue,
   filterAiAccounts,
   formatUsdCents,
   getBuiltInPlanListPriceCents,
   HIDDEN_CUSTOM_PLAN_FILTER_VALUE,
   normalizePlanKey,
   parseUsdToCents,
+  PLAN_FILTER_ESCAPE_PREFIX,
   resolveAiAccountView,
   resolvePlanListPrice,
   resolvePriceTier,
@@ -392,5 +395,219 @@ describe("ai-center plan list prices, tiers, scoped search, and sorting", () => 
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it("disambiguates plans named All, __unset__, __hidden_custom__, and prefix-prefixed names without altering real planKey or privacy mode", () => {
+    // 编码与解码可逆且保留普通值
+    expect(encodePlanFilterValue("pro")).toBe("pro");
+    expect(encodePlanFilterValue("ultra 20x")).toBe("ultra 20x");
+    expect(encodePlanFilterValue("all")).toBe(`${PLAN_FILTER_ESCAPE_PREFIX}all`);
+    expect(encodePlanFilterValue(UNSET_PLAN_FILTER_VALUE)).toBe(
+      `${PLAN_FILTER_ESCAPE_PREFIX}${UNSET_PLAN_FILTER_VALUE}`,
+    );
+    expect(encodePlanFilterValue(HIDDEN_CUSTOM_PLAN_FILTER_VALUE)).toBe(
+      `${PLAN_FILTER_ESCAPE_PREFIX}${HIDDEN_CUSTOM_PLAN_FILTER_VALUE}`,
+    );
+    expect(encodePlanFilterValue(`${PLAN_FILTER_ESCAPE_PREFIX}all`)).toBe(
+      `${PLAN_FILTER_ESCAPE_PREFIX}${PLAN_FILTER_ESCAPE_PREFIX}all`,
+    );
+    expect(encodePlanFilterValue(`${PLAN_FILTER_ESCAPE_PREFIX}pro`)).toBe(
+      `${PLAN_FILTER_ESCAPE_PREFIX}${PLAN_FILTER_ESCAPE_PREFIX}pro`,
+    );
+    expect(encodePlanFilterValue(PLAN_FILTER_ESCAPE_PREFIX)).toBe(
+      `${PLAN_FILTER_ESCAPE_PREFIX}${PLAN_FILTER_ESCAPE_PREFIX}`,
+    );
+
+    for (const key of [
+      "pro",
+      "ultra 20x",
+      "all",
+      UNSET_PLAN_FILTER_VALUE,
+      HIDDEN_CUSTOM_PLAN_FILTER_VALUE,
+      PLAN_FILTER_ESCAPE_PREFIX,
+      `${PLAN_FILTER_ESCAPE_PREFIX}all`,
+      `${PLAN_FILTER_ESCAPE_PREFIX}pro`,
+      `${PLAN_FILTER_ESCAPE_PREFIX}${PLAN_FILTER_ESCAPE_PREFIX}all`,
+    ]) {
+      expect(decodePlanFilterValue(encodePlanFilterValue(key))).toBe(key);
+    }
+    expect(decodePlanFilterValue("")).toBeNull();
+    expect(decodePlanFilterValue("all")).toBeNull();
+    expect(decodePlanFilterValue(UNSET_PLAN_FILTER_VALUE)).toBeNull();
+    expect(decodePlanFilterValue(HIDDEN_CUSTOM_PLAN_FILTER_VALUE)).toBeNull();
+    expect(decodePlanFilterValue(`${PLAN_FILTER_ESCAPE_PREFIX}pro`)).toBeNull();
+    expect(decodePlanFilterValue(PLAN_FILTER_ESCAPE_PREFIX)).toBeNull();
+
+    const overrides: AiPlanPrice[] = [
+      { platformId: "gemini", plan: "all", usdCents: 1500 },
+      { platformId: "gemini", plan: "__unset__", usdCents: 3000 },
+      { platformId: "gemini", plan: `${PLAN_FILTER_ESCAPE_PREFIX}pro`, usdCents: 4500 },
+    ];
+
+    const views = [
+      resolveAiAccountView(
+        { subscriptionId: "g_pro", platformId: "gemini", plan: "Pro" },
+        makeSub({ id: "g_pro", name: "G Pro" }),
+        PLATFORMS[2],
+        TODAY,
+        overrides,
+      ),
+      resolveAiAccountView(
+        { subscriptionId: "g_all_1", platformId: "gemini", plan: "All" },
+        makeSub({ id: "g_all_1", name: "G All 1" }),
+        PLATFORMS[2],
+        TODAY,
+        overrides,
+      ),
+      resolveAiAccountView(
+        { subscriptionId: "g_all_2", platformId: "gemini", plan: "all" },
+        makeSub({ id: "g_all_2", name: "G All 2" }),
+        PLATFORMS[2],
+        TODAY,
+        overrides,
+      ),
+      resolveAiAccountView(
+        { subscriptionId: "g_unset_name", platformId: "gemini", plan: "__unset__" },
+        makeSub({ id: "g_unset_name", name: "G Unset Name" }),
+        PLATFORMS[2],
+        TODAY,
+        overrides,
+      ),
+      resolveAiAccountView(
+        { subscriptionId: "g_hidden_name", platformId: "gemini", plan: "__hidden_custom__" },
+        makeSub({ id: "g_hidden_name", name: "G Hidden Name" }),
+        PLATFORMS[2],
+        TODAY,
+        overrides,
+      ),
+      resolveAiAccountView(
+        {
+          subscriptionId: "g_prefix_all",
+          platformId: "gemini",
+          plan: `${PLAN_FILTER_ESCAPE_PREFIX}all`,
+        },
+        makeSub({ id: "g_prefix_all", name: "G Prefix All" }),
+        PLATFORMS[2],
+        TODAY,
+        overrides,
+      ),
+      resolveAiAccountView(
+        {
+          subscriptionId: "g_prefix_pro",
+          platformId: "gemini",
+          plan: `${PLAN_FILTER_ESCAPE_PREFIX}Pro`,
+        },
+        makeSub({ id: "g_prefix_pro", name: "G Prefix Pro" }),
+        PLATFORMS[2],
+        TODAY,
+        overrides,
+      ),
+      resolveAiAccountView(
+        { subscriptionId: "g_empty", platformId: "gemini" },
+        makeSub({ id: "g_empty", name: "G Empty" }),
+        PLATFORMS[2],
+        TODAY,
+        overrides,
+      ),
+    ];
+
+    const options = buildPlatformPlanFilterOptions(views, false);
+    const values = options.map((o) => o.value);
+    expect(new Set(values).size).toBe(values.length);
+    expect(values).not.toContain("all");
+    expect(options).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ value: "pro", label: "Pro", count: 1, usdCents: 2000 }),
+        expect.objectContaining({
+          value: encodePlanFilterValue("all"),
+          label: "All",
+          count: 2,
+          usdCents: 1500,
+        }),
+        expect.objectContaining({
+          value: encodePlanFilterValue(UNSET_PLAN_FILTER_VALUE),
+          label: "__unset__",
+          count: 1,
+          usdCents: 3000,
+        }),
+        expect.objectContaining({
+          value: encodePlanFilterValue(HIDDEN_CUSTOM_PLAN_FILTER_VALUE),
+          label: "__hidden_custom__",
+          count: 1,
+          usdCents: null,
+        }),
+        expect.objectContaining({
+          value: encodePlanFilterValue(`${PLAN_FILTER_ESCAPE_PREFIX}all`),
+          label: `${PLAN_FILTER_ESCAPE_PREFIX}all`,
+          count: 1,
+          usdCents: null,
+        }),
+        expect.objectContaining({
+          value: encodePlanFilterValue(`${PLAN_FILTER_ESCAPE_PREFIX}pro`),
+          label: `${PLAN_FILTER_ESCAPE_PREFIX}Pro`,
+          count: 1,
+          usdCents: 4500,
+        }),
+        expect.objectContaining({
+          value: UNSET_PLAN_FILTER_VALUE,
+          label: "未设置",
+          count: 1,
+          isUnset: true,
+        }),
+      ]),
+    );
+
+    const filterIds = (planFilter: string) =>
+      filterAiAccounts(views, {
+        view: "gemini",
+        modeFilter: "all",
+        searchQuery: "",
+        planFilter,
+      }).map((v) => v.subscriptionId);
+
+    expect(filterIds("all")).toHaveLength(8);
+    expect(filterIds("pro")).toEqual(["g_pro"]);
+    expect(filterIds(encodePlanFilterValue("all"))).toEqual(["g_all_1", "g_all_2"]);
+    expect(filterIds(encodePlanFilterValue(UNSET_PLAN_FILTER_VALUE))).toEqual(["g_unset_name"]);
+    expect(filterIds(encodePlanFilterValue(HIDDEN_CUSTOM_PLAN_FILTER_VALUE))).toEqual([
+      "g_hidden_name",
+    ]);
+    expect(filterIds(encodePlanFilterValue(`${PLAN_FILTER_ESCAPE_PREFIX}all`))).toEqual([
+      "g_prefix_all",
+    ]);
+    expect(filterIds(encodePlanFilterValue(`${PLAN_FILTER_ESCAPE_PREFIX}pro`))).toEqual([
+      "g_prefix_pro",
+    ]);
+    expect(filterIds(UNSET_PLAN_FILTER_VALUE)).toEqual(["g_empty"]);
+    expect(filterIds(HIDDEN_CUSTOM_PLAN_FILTER_VALUE)).toEqual([
+      "g_all_1",
+      "g_all_2",
+      "g_unset_name",
+      "g_hidden_name",
+      "g_prefix_all",
+      "g_prefix_pro",
+    ]);
+    // 非规范前缀值不误命中任何套餐
+    expect(filterIds(`${PLAN_FILTER_ESCAPE_PREFIX}pro`)).toEqual([]);
+
+    // 隐私模式仍折叠所有冲突/前缀自定义套餐且不泄露名称
+    const privacyOptions = buildPlatformPlanFilterOptions(views, true);
+    expect(privacyOptions.map((o) => [o.value, o.count])).toEqual([
+      ["pro", 1],
+      [HIDDEN_CUSTOM_PLAN_FILTER_VALUE, 6],
+      [UNSET_PLAN_FILTER_VALUE, 1],
+    ]);
+
+    // 价格共享仍使用真实 planKey，不受筛选编码影响
+    const entries = buildPlanPriceManagerEntries(PLATFORMS, views, overrides, "gemini");
+    expect(entries.map((e) => [e.planKey, e.accountCount, e.effectiveUsdCents])).toEqual(
+      expect.arrayContaining([
+        ["all", 2, 1500],
+        ["__unset__", 1, 3000],
+        ["__hidden_custom__", 1, null],
+        [`${PLAN_FILTER_ESCAPE_PREFIX}all`, 1, null],
+        [`${PLAN_FILTER_ESCAPE_PREFIX}pro`, 1, 4500],
+      ]),
+    );
   });
 });

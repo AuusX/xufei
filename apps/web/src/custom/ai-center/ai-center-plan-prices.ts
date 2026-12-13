@@ -17,7 +17,14 @@ export type PlanListPriceSource = "manual" | "preset" | "none";
 
 export const UNSET_PLAN_FILTER_VALUE = "__unset__";
 export const HIDDEN_CUSTOM_PLAN_FILTER_VALUE = "__hidden_custom__";
+export const PLAN_FILTER_ESCAPE_PREFIX = "plan:";
 export const UNPRICED_TIER_VALUE = "unpriced";
+
+const RESERVED_PLAN_FILTER_VALUES = new Set<string>([
+  "all",
+  UNSET_PLAN_FILTER_VALUE,
+  HIDDEN_CUSTOM_PLAN_FILTER_VALUE,
+]);
 
 export const TIER_10_20_KEY = "tier:10-20";
 export const TIER_100_KEY = "tier:100";
@@ -40,6 +47,36 @@ export function maskPlanForPrivacy(plan: string): string {
 /** 规范化套餐键：严格对齐后端约定。 */
 export function normalizePlanKey(plan: string): string {
   return plan.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
+}
+
+/**
+ * 将规范化套餐键编码为 `<select>` 筛选 option value：
+ * - 普通套餐键（如 `pro`、`ultra 20x`）原样保留；
+ * - 与保留筛选值（`all` / `__unset__` / `__hidden_custom__`）或转义前缀自身冲突时前置 `plan:`，可逆且无碰撞。
+ */
+export function encodePlanFilterValue(planKey: string): string {
+  if (
+    RESERVED_PLAN_FILTER_VALUES.has(planKey) ||
+    planKey.startsWith(PLAN_FILTER_ESCAPE_PREFIX)
+  ) {
+    return `${PLAN_FILTER_ESCAPE_PREFIX}${planKey}`;
+  }
+  return planKey;
+}
+
+/** 逆向解码套餐筛选 option value；保留值或非规范前缀值返回 null。 */
+export function decodePlanFilterValue(filterValue: string): string | null {
+  if (!filterValue || RESERVED_PLAN_FILTER_VALUES.has(filterValue)) {
+    return null;
+  }
+  if (filterValue.startsWith(PLAN_FILTER_ESCAPE_PREFIX)) {
+    const rawKey = filterValue.slice(PLAN_FILTER_ESCAPE_PREFIX.length);
+    return RESERVED_PLAN_FILTER_VALUES.has(rawKey) ||
+      rawKey.startsWith(PLAN_FILTER_ESCAPE_PREFIX)
+      ? rawKey
+      : null;
+  }
+  return filterValue;
 }
 
 export function makePlatformPlanCompositeKey(platformId: string, planKey: string): string {
@@ -360,8 +397,8 @@ export function buildPlatformPlanFilterOptions(
   }
 
   const options: PlatformPlanFilterOption[] = [...byKey.entries()]
-    .map(([value, entry]) => ({
-      value,
+    .map(([planKey, entry]) => ({
+      value: encodePlanFilterValue(planKey),
       label: entry.label,
       count: entry.count,
       usdCents: entry.usdCents,

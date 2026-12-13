@@ -159,148 +159,151 @@ export function AiCenterSearchToolbar({
 
   return (
     <div className="space-y-1.5 sm:space-y-2">
-      <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-2">
-        <div className="relative min-w-0 flex-1">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            aria-label="搜索 AI 账号"
-            value={effectiveQuery}
-            disabled={privacyMode}
-            onChange={(e) => {
-              if (privacyMode) return;
-              onSearchChange(e.target.value);
-            }}
-            placeholder={
-              privacyMode
-                ? "隐私模式已隐藏搜索，点击「显示明文」恢复"
-                : activeView === "all"
-                  ? "搜索全部账号的邮箱、别名、卡名/尾号或套餐…"
-                  : `在「${scopeLabel}」内搜索邮箱、别名、卡名/尾号或套餐…`
-            }
-            className="h-9 pr-8 pl-8 text-sm"
-          />
-          {hasSearch ? (
+      {/* 小屏使用 2 列 grid 让「套餐标价」与「全部/自用/拼车」同行、下行为套餐/标价档与排序；sm 及以上维持原双行 flex */}
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-1.5 sm:flex sm:flex-col sm:items-stretch sm:gap-2">
+        <div className="contents sm:flex sm:items-center sm:gap-2">
+          <div className="relative col-span-2 row-start-1 min-w-0 sm:flex-1">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              aria-label="搜索 AI 账号"
+              value={effectiveQuery}
+              disabled={privacyMode}
+              onChange={(e) => {
+                if (privacyMode) return;
+                onSearchChange(e.target.value);
+              }}
+              placeholder={
+                privacyMode
+                  ? "隐私模式已隐藏搜索，点击「显示明文」恢复"
+                  : activeView === "all"
+                    ? "搜索全部账号的邮箱、别名、卡名/尾号或套餐…"
+                    : `在「${scopeLabel}」内搜索邮箱、别名、卡名/尾号或套餐…`
+              }
+              className="h-9 pr-8 pl-8 text-sm"
+            />
+            {hasSearch ? (
+              <button
+                type="button"
+                aria-label="清除搜索"
+                onClick={() => onSearchChange("")}
+                className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            ) : null}
+          </div>
+
+          <div
+            role="group"
+            aria-label="自用或拼车筛选"
+            className="col-start-1 row-start-2 inline-flex shrink-0 justify-self-start rounded-lg border bg-muted/40 p-0.5"
+          >
+            {(
+              [
+                ["all", "全部"],
+                ["solo", "自用"],
+                ["carpool", "拼车"],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={modeFilter === value}
+                onClick={() => onModeFilterChange(value)}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-3 sm:py-1.5 ${
+                  modeFilter === value
+                    ? "bg-background text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* 紧凑筛选与标价排序条：平台视图按实际套餐精确筛选，总览/快捷视图按美元标价档筛选 */}
+        <div className="contents sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+          <div className="col-start-1 row-start-3 min-w-0 sm:max-w-64 sm:flex-initial">
+            {onPlatformView ? (
+              <select
+                aria-label="按套餐筛选"
+                value={planFilter}
+                onChange={(e) => onPlanFilterChange(e.target.value)}
+                className="h-8 w-full min-w-0 rounded-lg border border-input bg-card px-2.5 text-xs font-medium text-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <option value="all">全部套餐</option>
+                {platformPlanOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.isUnset || opt.isHiddenCustom
+                      ? `${opt.label}（${opt.count}）`
+                      : opt.usdCents !== null
+                        ? `${opt.label} · 标价 ${formatUsdCents(opt.usdCents)}（${opt.count}）`
+                        : `${opt.label} · 未定价（${opt.count}）`}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <select
+                aria-label="按标价档筛选"
+                value={priceTierFilter}
+                onChange={(e) => onPriceTierFilterChange(e.target.value)}
+                className="h-8 w-full min-w-0 rounded-lg border border-input bg-card px-2.5 text-xs font-medium text-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <option value="all">全部标价</option>
+                {priceTierOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}（{opt.count}）
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-label="切换套餐标价排序"
+            title="正常账号按套餐美元标价排序（已过期与7天临期优先，未定价双向置后）"
+            className="col-start-2 row-start-3 h-8 shrink-0 justify-self-end px-2.5 text-xs"
+            onClick={onTogglePriceSort}
+          >
+            {priceSortOrder === "desc" ? (
+              <>
+                <ArrowDownWideNarrow className="mr-1 h-3.5 w-3.5" />
+                标价高→低
+              </>
+            ) : (
+              <>
+                <ArrowUpNarrowWide className="mr-1 h-3.5 w-3.5" />
+                标价低→高
+              </>
+            )}
+          </Button>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="col-start-2 row-start-2 h-8 shrink-0 justify-self-end px-2.5 text-xs"
+            title="管理同平台同套餐的共享美元标价（仅用于筛选与排序）"
+            onClick={onOpenPlanPriceDialog}
+          >
+            <Tag className="mr-1 h-3.5 w-3.5" />
+            套餐标价
+          </Button>
+
+          {hasActiveNonSearchFilters ? (
             <button
               type="button"
-              aria-label="清除搜索"
-              onClick={() => onSearchChange("")}
-              className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+              onClick={onResetAllFilters}
+              className="col-span-2 row-start-4 shrink-0 justify-self-start px-1.5 py-1 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
             >
-              <X className="h-3.5 w-3.5" />
+              重置筛选
             </button>
           ) : null}
         </div>
-
-        <div
-          role="group"
-          aria-label="自用或拼车筛选"
-          className="inline-flex shrink-0 self-start rounded-lg border bg-muted/40 p-0.5 sm:self-auto"
-        >
-          {(
-            [
-              ["all", "全部"],
-              ["solo", "自用"],
-              ["carpool", "拼车"],
-            ] as const
-          ).map(([value, label]) => (
-            <button
-              key={value}
-              type="button"
-              aria-pressed={modeFilter === value}
-              onClick={() => onModeFilterChange(value)}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-3 sm:py-1.5 ${
-                modeFilter === value
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* 紧凑筛选与标价排序条：平台视图按实际套餐精确筛选，总览/快捷视图按美元标价档筛选 */}
-      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-        <div className="min-w-0 flex-1 basis-40 sm:max-w-64 sm:flex-initial">
-          {onPlatformView ? (
-            <select
-              aria-label="按套餐筛选"
-              value={planFilter}
-              onChange={(e) => onPlanFilterChange(e.target.value)}
-              className="h-8 w-full min-w-0 rounded-lg border border-input bg-card px-2.5 text-xs font-medium text-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <option value="all">全部套餐</option>
-              {platformPlanOptions.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.isUnset || opt.isHiddenCustom
-                    ? `${opt.label}（${opt.count}）`
-                    : opt.usdCents !== null
-                      ? `${opt.label} · 标价 ${formatUsdCents(opt.usdCents)}（${opt.count}）`
-                      : `${opt.label} · 未定价（${opt.count}）`}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <select
-              aria-label="按标价档筛选"
-              value={priceTierFilter}
-              onChange={(e) => onPriceTierFilterChange(e.target.value)}
-              className="h-8 w-full min-w-0 rounded-lg border border-input bg-card px-2.5 text-xs font-medium text-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <option value="all">全部标价</option>
-              {priceTierOptions.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}（{opt.count}）
-                </option>
-              ))}
-            </select>
-          )}
-        </div>
-
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          aria-label="切换套餐标价排序"
-          title="正常账号按套餐美元标价排序（已过期与7天临期优先，未定价双向置后）"
-          className="h-8 shrink-0 px-2.5 text-xs"
-          onClick={onTogglePriceSort}
-        >
-          {priceSortOrder === "desc" ? (
-            <>
-              <ArrowDownWideNarrow className="mr-1 h-3.5 w-3.5" />
-              标价高→低
-            </>
-          ) : (
-            <>
-              <ArrowUpNarrowWide className="mr-1 h-3.5 w-3.5" />
-              标价低→高
-            </>
-          )}
-        </Button>
-
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="h-8 shrink-0 px-2.5 text-xs"
-          title="管理同平台同套餐的共享美元标价（仅用于筛选与排序）"
-          onClick={onOpenPlanPriceDialog}
-        >
-          <Tag className="mr-1 h-3.5 w-3.5" />
-          套餐标价
-        </Button>
-
-        {hasActiveNonSearchFilters ? (
-          <button
-            type="button"
-            onClick={onResetAllFilters}
-            className="shrink-0 px-1.5 py-1 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-          >
-            重置筛选
-          </button>
-        ) : null}
       </div>
 
       {privacyMode ? (

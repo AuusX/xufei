@@ -10,7 +10,15 @@ import {
   type SaveAiCenterStateInput,
 } from "./api";
 import AiCenterPage from "./ai-center-page";
-import { TIER_10_20_KEY, TIER_200_KEY, UNPRICED_TIER_VALUE, UNSET_PLAN_FILTER_VALUE } from "./ai-center-model";
+import {
+  encodePlanFilterValue,
+  HIDDEN_CUSTOM_PLAN_FILTER_VALUE,
+  PLAN_FILTER_ESCAPE_PREFIX,
+  TIER_10_20_KEY,
+  TIER_200_KEY,
+  UNPRICED_TIER_VALUE,
+  UNSET_PLAN_FILTER_VALUE,
+} from "./ai-center-model";
 
 const apiMocks = vi.hoisted(() => ({
   fetchAiCenterState: vi.fn<() => Promise<AiCenterState>>(),
@@ -467,5 +475,123 @@ describe("AiCenterPage scoped search, plan/price-tier filters, sorting, and plan
 
     fireEvent.click(screen.getByRole("button", { name: "套餐标价" }));
     expect(screen.getByRole("alert")).toHaveTextContent("当前账号有未保存的编辑草稿");
+  });
+
+  it("accurately filters plans named All, __unset__, __hidden_custom__, and escaped-prefix names while keeping a single compact mobile toolbar button", async () => {
+    const subs = [
+      makeSub({ id: "sub_c_pro", name: "常规 Pro 号", nextBillingDate: "2026-09-20" }),
+      makeSub({ id: "sub_c_all", name: "套餐名为 All 的号", nextBillingDate: "2026-09-19" }),
+      makeSub({ id: "sub_c_unset_name", name: "套餐名为 __unset__ 的号", nextBillingDate: "2026-09-18" }),
+      makeSub({
+        id: "sub_c_hidden_name",
+        name: "套餐名为 __hidden_custom__ 的号",
+        nextBillingDate: "2026-09-17",
+      }),
+      makeSub({
+        id: "sub_c_prefix_all",
+        name: "套餐名为前缀 All 的号",
+        nextBillingDate: "2026-09-16",
+      }),
+      makeSub({
+        id: "sub_c_prefix_pro",
+        name: "套餐名为前缀 Pro 的号",
+        nextBillingDate: "2026-09-15",
+      }),
+      makeSub({ id: "sub_c_empty", name: "真正未填套餐的号", nextBillingDate: "2026-09-14" }),
+    ];
+
+    apiMocks.fetchAiCenterState.mockResolvedValue({
+      revision: 12,
+      platforms: PLATFORMS,
+      planPrices: [],
+      links: [
+        { subscriptionId: "sub_c_pro", platformId: "gemini", alias: "常规 Pro 号", plan: "Pro" },
+        { subscriptionId: "sub_c_all", platformId: "gemini", alias: "套餐名为 All 的号", plan: "All" },
+        {
+          subscriptionId: "sub_c_unset_name",
+          platformId: "gemini",
+          alias: "套餐名为 __unset__ 的号",
+          plan: "__unset__",
+        },
+        {
+          subscriptionId: "sub_c_hidden_name",
+          platformId: "gemini",
+          alias: "套餐名为 __hidden_custom__ 的号",
+          plan: "__hidden_custom__",
+        },
+        {
+          subscriptionId: "sub_c_prefix_all",
+          platformId: "gemini",
+          alias: "套餐名为前缀 All 的号",
+          plan: `${PLAN_FILTER_ESCAPE_PREFIX}all`,
+        },
+        {
+          subscriptionId: "sub_c_prefix_pro",
+          platformId: "gemini",
+          alias: "套餐名为前缀 Pro 的号",
+          plan: `${PLAN_FILTER_ESCAPE_PREFIX}Pro`,
+        },
+        { subscriptionId: "sub_c_empty", platformId: "gemini", alias: "真正未填套餐的号" },
+      ],
+      subscriptions: subs,
+    });
+
+    renderPage();
+    await screen.findByText("常规 Pro 号");
+
+    // 工具栏中「套餐标价」仅存在单个按钮，且移动端网格与自用/拼车同行、下行为下拉框与排序
+    const priceButtons = screen.getAllByRole("button", { name: "套餐标价" });
+    expect(priceButtons).toHaveLength(1);
+    const modeGroup = screen.getByRole("group", { name: "自用或拼车筛选" });
+    const sortButton = screen.getByRole("button", { name: "切换套餐标价排序" });
+    expect(modeGroup.className).toContain("row-start-2");
+    expect(priceButtons[0]?.className).toContain("row-start-2");
+    expect(sortButton.className).toContain("row-start-3");
+
+    const sidebar = screen.getByLabelText("AI 平台与快捷筛选");
+    fireEvent.click(within(sidebar).getByRole("button", { name: /^Gemini/ }));
+
+    const planSelect = screen.getByLabelText("按套餐筛选") as HTMLSelectElement;
+    const optionValues = Array.from(planSelect.options).map((o) => o.value);
+    expect(new Set(optionValues).size).toBe(optionValues.length);
+
+    const expectOnlyVisible = (expectedTitle: string) => {
+      const rendered = getRenderedAccountTitles();
+      expect(rendered).toHaveLength(1);
+      expect(rendered[0]).toContain(expectedTitle);
+    };
+
+    // 分别精确命中 All / __unset__ / __hidden_custom__ / 前缀开头套餐 / 普通 Pro / 真正未设置
+    fireEvent.change(planSelect, { target: { value: encodePlanFilterValue("all") } });
+    expectOnlyVisible("套餐名为 All 的号");
+
+    fireEvent.change(planSelect, {
+      target: { value: encodePlanFilterValue(UNSET_PLAN_FILTER_VALUE) },
+    });
+    expectOnlyVisible("套餐名为 __unset__ 的号");
+
+    fireEvent.change(planSelect, {
+      target: { value: encodePlanFilterValue(HIDDEN_CUSTOM_PLAN_FILTER_VALUE) },
+    });
+    expectOnlyVisible("套餐名为 __hidden_custom__ 的号");
+
+    fireEvent.change(planSelect, {
+      target: { value: encodePlanFilterValue(`${PLAN_FILTER_ESCAPE_PREFIX}all`) },
+    });
+    expectOnlyVisible("套餐名为前缀 All 的号");
+
+    fireEvent.change(planSelect, {
+      target: { value: encodePlanFilterValue(`${PLAN_FILTER_ESCAPE_PREFIX}pro`) },
+    });
+    expectOnlyVisible("套餐名为前缀 Pro 的号");
+
+    fireEvent.change(planSelect, { target: { value: "pro" } });
+    expectOnlyVisible("常规 Pro 号");
+
+    fireEvent.change(planSelect, { target: { value: UNSET_PLAN_FILTER_VALUE } });
+    expectOnlyVisible("真正未填套餐的号");
+
+    fireEvent.change(planSelect, { target: { value: "all" } });
+    expect(getRenderedAccountTitles()).toHaveLength(7);
   });
 });
