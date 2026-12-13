@@ -482,6 +482,85 @@ describe("extractAiCenterHints", () => {
       expect(hints.plan, `${label} plan`).toBe(expectedPlan);
     }
   });
+
+  it("handles long consecutive whitespace and common hyphenated plan labels", () => {
+    const longSpaces = " ".repeat(60_000);
+    const mixedWhitespace = " \t\u3000\n".repeat(15_000);
+
+    // 长连续空白下无二义回溯，未命中细粒度后缀时正确回落到粗粒度套餐
+    expect(
+      extractAiCenterHints({
+        name: "ChatGPT 账号",
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: "https://chatgpt.com",
+        notes: `pro${longSpaces}fallback`,
+      }),
+    ).toEqual({
+      email: null,
+      cardName: null,
+      cardLast4: null,
+      platformId: "chatgpt",
+      plan: "Pro",
+    });
+
+    expect(
+      extractAiCenterHints({
+        name: "Claude 账号",
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: "https://claude.ai",
+        notes: `max${mixedWhitespace}20x`,
+      }).plan,
+    ).toBe("Max 20x");
+
+    expect(
+      extractAiCenterHints({
+        name: "OpenCode 账号",
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: "https://opencode.ai",
+        notes: `go${longSpaces}fallback`,
+      }).plan,
+    ).toBe("Go");
+
+    const hyphenatedCases: Array<[label: string, name: string, expectedPlatform: string, expectedPlan: string]> = [
+      ["Claude Max-20x", "Claude Max-20x", "claude", "Max 20x"],
+      ["Claude Max - 5x", "Claude Max - 5x", "claude", "Max 5x"],
+      ["Claude Max–20x en-dash", "Claude Max–20x", "claude", "Max 20x"],
+      ["Gemini Ultra-20x", "Gemini Ultra-20x", "gemini", "Ultra 20x"],
+      ["Google AI Ultra - 5×", "Google AI Ultra - 5×", "gemini", "Ultra 5x"],
+      ["Gemini Ultra—20x em-dash", "Gemini Ultra—20x", "gemini", "Ultra 20x"],
+      ["ChatGPT Pro-200", "ChatGPT Pro-200", "chatgpt", "Pro 200"],
+      ["ChatGPT Pro - $200", "ChatGPT Pro - $200", "chatgpt", "Pro 200"],
+      ["ChatGPT Pro-100", "ChatGPT Pro-100", "chatgpt", "Pro 100"],
+      ["ChatGPT Pro-$500", "ChatGPT Pro-$500", "chatgpt", "Pro 500"],
+      ["ChatGPT Pro-5x", "ChatGPT Pro-5x", "chatgpt", "Pro 5x"],
+      ["ChatGPT Pro - 20x", "ChatGPT Pro - 20x", "chatgpt", "Pro 20x"],
+      ["OpenCode Go-Plus", "OpenCode Go-Plus", "opencode", "Go Plus"],
+      ["OpenCode Go - Plus", "OpenCode Go - Plus", "opencode", "Go Plus"],
+      ["OpenCode Go–Plus en-dash", "OpenCode Go–Plus", "opencode", "Go Plus"],
+      ["OpenCode Go +", "OpenCode Go +", "opencode", "Go Plus"],
+      ["ChatGPT Pro-200元 guard", "ChatGPT Pro-200元", "chatgpt", "Pro"],
+      ["ChatGPT Pro 200-500 guard", "ChatGPT Pro 200-500", "chatgpt", "Pro"],
+    ];
+
+    for (const [label, name, expectedPlatform, expectedPlan] of hyphenatedCases) {
+      const hints = extractAiCenterHints({
+        name,
+        account: null,
+        cardLast4: null,
+        paymentMethod: null,
+        website: null,
+        notes: null,
+      });
+      expect(hints.platformId, `${label} platformId`).toBe(expectedPlatform);
+      expect(hints.plan, `${label} plan`).toBe(expectedPlan);
+    }
+  });
 });
 
 describe("normalizeAiPlanKey", () => {

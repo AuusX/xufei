@@ -175,7 +175,7 @@ AI 中心提供多平台 AI 账号归档、作用域搜索与信用卡反查、�
 - **AI 关联不改原数据**：关联、编辑元数据、配置套餐标价或移出 AI 中心仅原子写入 4 张 `ai_center_*` 表（受 `revision` 乐观锁与 `subscriptions.user_id` 归属守卫保护），**绝不修改或删除**上游 `subscriptions`、家庭共享 `cost_sharing_json` 或 `carpool_*` 表中的任何数据。可选覆盖字段留空时实时跟随拼车/订阅自动提取值，不固化覆盖。
 - **搜索作用域、筛选与排序**：
   - **搜索范围**：平台视图与快捷栏目（如拼车、即将到期、已过期）下的手动搜索**仅限当前栏目范围**；**全部账号**视图下手动搜索为**全局**范围；点击信用卡触发的反查为**跨平台**检索。
-  - **筛选方式**：平台内按**实际套餐精确筛选**；全部账号按**美元月标价分档**筛选（`$10–20`、`$100`、`$200`、`其他`、`未定价`）。
+  - **筛选方式**：平台内按**实际套餐精确筛选**；平台外视图（全部账号及拼车、即将到期、已过期等快捷栏目）按**美元月标价分档**筛选：`$10–20`（`$10.00–$20.00`）、`$100`（`$99.00–$100.00` 归 `$100`）、`$200`（`$199.00–$200.00` 归 `$200`），其他具体金额（如 `$4.99`、`$8`、`$40`、`$500`）按实际金额单独列出（并非单一「其他」选项），以及`未定价`。
   - **排序规则**：**已过期及 7 日内临期**账号优先展示；其余正常账号默认按美元月标价**降序**排列，可切换为**升序**。
 - **套餐美元月标价规则**：
   - **仅用于筛选排序，不换算实付成本**：标价仅作为展示档位与排序依据，不换算也不替代实付成本；例如 Gemini Pro 实付 `720 JPY` 仍归 `$20` 档，统计汇总与拼车金额口径不变。
@@ -186,18 +186,18 @@ AI 中心提供多平台 AI 账号归档、作用域搜索与信用卡反查、�
 
 ### 本地公开月价参考（2026-12-13 核对，非实时请求）
 
-本地预设为静态参考表，运行时**不发实时请求**，默认取**整数美元档价**（官方调价、未知套餐或多档歧义时可手动覆盖）：
+本地预设为静态参考表，运行时**不发实时请求**，常见整数档价（如 `$10`、`$20`、`$100`、`$200`）与保留实际美元小数及其他具体金额（如 Gemini Plus `$4.99`、ChatGPT Go `$8`、OpenCode Go Plus `$40`、ChatGPT Pro 500 `$500`）并存；官方调价、未知套餐或多档歧义（如裸 Gemini Ultra、裸 ChatGPT Pro）时可手动覆盖：
 
 | 平台 | 参考套餐 / 档价 | 官方来源链接 |
 |---|---|---|
-| Gemini | Pro `$20`、Ultra 5x `$100`、Ultra 20x `$200` | <https://gemini.google/subscriptions/> |
-| Claude | Pro / Max / Ultra | <https://claude.com/pricing> |
-| ChatGPT | Plus / Pro 100 / Pro 200 / Pro 500 | <https://help.openai.com/en/articles/6950777-what-is-chatgpt-plus>、<https://help.openai.com/en/articles/9793128-what-is-chatgpt-pro> |
-| OpenCode | Go / Go Plus | <https://opencode.ai/go> |
+| Gemini | Plus `$4.99`、Pro `$20`、Ultra 5x `$100`、Ultra 20x `$200` | <https://gemini.google/subscriptions/> |
+| Claude | Pro `$20`、Max / Max 5x `$100`、Max 20x / Ultra `$200` | <https://claude.com/pricing> |
+| ChatGPT | Go `$8`、Plus `$20`、Pro 100（5x）`$100`、Pro 200（20x）`$200`、Pro 500 `$500` | <https://openai.com/index/introducing-chatgpt-go/>、<https://help.openai.com/en/articles/6950777-what-is-chatgpt-plus>、<https://help.openai.com/en/articles/9793128-what-is-chatgpt-pro> |
+| OpenCode | Go `$10`、Go Plus `$40` | <https://opencode.ai/go> |
 
 ### 自定义表（4 张 `ai_center_*` 表）
 
-均在 `apps/worker/src/custom/ai-center/schema.ts` 通过 `ensureAiCenterSchema` 运行时幂等**增量懒建**（保留原有 3 张表并新增第 4 张 `ai_center_plan_price`，**无上游编号迁移**；除原有 2 个排序索引 `idx_ai_center_platform_user_order`、`idx_ai_center_link_user_order` 外，另建有订阅索引 `idx_ai_center_link_subscription`）：
+均在 `apps/worker/src/custom/ai-center/schema.ts` 通过 `ensureAiCenterSchema` 运行时幂等**增量懒建**（保留原有 3 张表并新增第 4 张 `ai_center_plan_price`，**无上游编号迁移**；共维护 4 个索引：原有排序索引 `idx_ai_center_platform_user_order`、`idx_ai_center_link_user_order`，订阅索引 `idx_ai_center_link_subscription`，以及新增标价排序索引 `idx_ai_center_plan_price_user_order`）：
 
 | 自定义表 | 用途 |
 |---|---|
